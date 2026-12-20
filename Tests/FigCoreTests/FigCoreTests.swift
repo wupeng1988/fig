@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import FigCore
@@ -326,4 +327,82 @@ private func makeTempDir(_ name: String = "fig-test") throws -> URL {
     let msg = try #require(try store.allMessages(conversationID: convID).first)
     #expect(msg.attachments.first?.status == "present")
     #expect(try store.search(query: "重复消息测试").count == 1)
+}
+
+
+@Test func replaceAttachmentsPreservesUsableAttachmentsWhenSourceUnavailable() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: 1, serverID: "1", sortSeq: 1000, createTime: 1000, rawType: 3, contentHash: "h1")
+    let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+    let stored = try store.media.storeData(Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), ext: "png")
+    let present = Attachment(kind: "image", sha256: stored.sha256, storedRelPath: stored.relativePath, size: stored.size, mime: "image/png", status: "present", transcription: "保留转写", ocrText: "保留OCR")
+    let msgID = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "image", typeBase: 3, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [present]))
+    // 重新解析时源文件已不可用（微信端删除后重新迁移）：new 为 missing
+    let unavailable = Attachment(kind: "image", size: 10, mime: "image/png", status: "missing")
+    try store.replaceAttachments(messageID: msgID, attachments: [unavailable])
+    let kept = try #require(try store.attachments(messageID: msgID).first)
+    #expect(kept.status == "present")
+    #expect(kept.sha256 == stored.sha256)
+    #expect(kept.storedRelPath == stored.relativePath)
+    #expect(kept.transcription == "保留转写")
+    #expect(kept.ocrText == "保留OCR")
+    // 新解析仅找到缩略图时不能把 present 降级为 thumb
+    let thumbStored = try store.media.storeData(Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]), ext: "jpg")
+    let thumb = Attachment(kind: "image", sha256: thumbStored.sha256, storedRelPath: thumbStored.relativePath, size: thumbStored.size, mime: "image/jpeg", status: "thumb")
+    try store.replaceAttachments(messageID: msgID, attachments: [thumb])
+    #expect(try store.attachments(messageID: msgID).first?.status == "present")
+    // 新的可用附件（更优）仍可正常升级替换
+    let better = try store.media.storeData(Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x11, 0x22]), ext: "jpg")
+    let betterAtt = Attachment(kind: "image", sha256: better.sha256, storedRelPath: better.relativePath, size: better.size, mime: "image/jpeg", status: "present")
+    try store.replaceAttachments(messageID: msgID, attachments: [betterAtt])
+    let updated = try #require(try store.attachments(messageID: msgID).first)
+    #expect(updated.status == "present")
+    #expect(updated.sha256 == better.sha256)
+}
+
+@Test func casRecoveryRestoresMissingFileAndVideoByMD5() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: 1, serverID: "1", sortSeq: 1000, createTime: 1000, rawType: 49, contentHash: "h1")
+    let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+    func md5Hex(_ data: Data) -> String {
+        Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    let fileData = Data(repeating: 0x41, count: 1024)
+    let fileStored = try store.media.storeData(fileData, ext: "txt")
+    let videoData = Data(repeating: 0x42, count: 2048)
+    let videoStored = try store.media.storeFile(at: { () throws -> URL in
+        let u = dir.appendingPathComponent("tmp-video.mp4")
+        try videoData.write(to: u)
+        return u
+    }(), ext: "mp4")
+    let sizeOnlyData = Data(repeating: 0x43, count: 3000)
+    let sizeOnlyStored = try store.media.storeData(sizeOnlyData, ext: "bin")
+    let fileAtt = Attachment(kind: "file", size: Int64(fileData.count), mime: "text/plain", originalName: "a.txt", status: "missing", extraJSON: "{\"md5\":\"\(md5Hex(fileData))\",\"totallen\":\(fileData.count)}")
+    let videoAtt = Attachment(kind: "video", size: Int64(videoData.count), mime: "video/mp4", status: "missing", extraJSON: "{\"attrs\":{\"newmd5\":\"\(md5Hex(videoData))\",\"length\":\"\(videoData.count)\"}}")
+    let sizeOnlyAtt = Attachment(kind: "file", size: Int64(sizeOnlyData.count), mime: "application/octet-stream", originalName: "b.bin", status: "missing", extraJSON: "{}")
+    _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "file", typeBase: 49, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [fileAtt, videoAtt, sizeOnlyAtt]))
+    let recovered = try store.recoverFileAndVideoAttachmentsFromCAS()
+    #expect(recovered == 3)
+    let rows = try store.attachments(messageID: 1).sorted { $0.kind < $1.kind || ($0.kind == $1.kind && $0.originalName < $1.originalName) }
+    let byKind = Dictionary(grouping: rows, by: { $0.kind })
+    #expect(byKind["file"]?.count == 2)
+    #expect(byKind["file"]?.allSatisfy { $0.status == "present" } == true)
+    let recoveredFile = try #require(byKind["file"]?.first(where: { $0.originalName == "a.txt" }))
+    #expect(recoveredFile.sha256 == fileStored.sha256)
+    #expect(recoveredFile.storedRelPath == fileStored.relativePath)
+    let recoveredVideo = try #require(byKind["video"]?.first)
+    #expect(recoveredVideo.status == "present")
+    #expect(recoveredVideo.sha256 == videoStored.sha256)
+    #expect(recoveredVideo.storedRelPath == videoStored.relativePath)
+    let sizeOnly = try #require(byKind["file"]?.first(where: { $0.originalName == "b.bin" }))
+    #expect(sizeOnly.status == "present")
+    #expect(sizeOnly.sha256 == sizeOnlyStored.sha256)
+    // 再次调用不应重复恢复
+    #expect(try store.recoverFileAndVideoAttachmentsFromCAS() == 0)
 }

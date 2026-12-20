@@ -274,9 +274,11 @@ public final class SyncEngine {
 
             // 重试此前缺失/失败的附件：微信可能在其后重新下载了文件/图片
             if options.resolveMedia {
+                // 先从 fig 本地媒体库恢复：微信删除记录后重新迁移时媒体源已不存在，但之前归档的文件/视频仍在 CAS 中
+                let casRecovered = (try? store.recoverFileAndVideoAttachmentsFromCAS(log: log)) ?? 0
                 let retry = try retryPendingAttachments(isCancelled: isCancelled, log: log, progress: progress, force: options.forceAttachmentRetry)
                 report.attachmentsRetried = retry.retried
-                report.attachmentsRecovered = retry.recovered
+                report.attachmentsRecovered = retry.recovered + casRecovered
             }
 
             try store.finishSyncRun(id: runID, status: "success", statsJSON: report.statsJSON)

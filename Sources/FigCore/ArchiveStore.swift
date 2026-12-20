@@ -332,26 +332,55 @@ public final class ArchiveStore {
     }
 
     public func replaceAttachments(messageID: Int64, attachments: [Attachment], now: Int64 = Int64(Date().timeIntervalSince1970)) throws {
-        let existingRows = try db.query("SELECT sha256, kind, transcription, ocr_text, extra_json FROM attachment WHERE message_id = ?", [.integer(messageID)])
-        var preserved: [String: (transcription: String, ocr: String)] = [:]
-        for row in existingRows {
-            if let sha = row.string(0), !sha.isEmpty {
-                let key = "\(sha)|\(row.stringValue(1))"
-                preserved[key] = (row.stringValue(2), row.stringValue(3))
+        // 保留已有可用附件：重新解析/同步时若微信源文件已不可用（例如删除聊天记录后重新迁移），
+        // 不能把已归档的 present/thumb 降级成 missing，否则之前可查看的文件/图片/视频会变成不可用。
+        let existing = try self.attachments(messageID: messageID)
+        func rank(_ status: String) -> Int {
+            switch status {
+            case "present": return 2
+            case "thumb": return 1
+            default: return 0
             }
         }
+        func isUsable(_ a: Attachment) -> Bool {
+            guard rank(a.status) > 0, let rel = a.storedRelPath, !rel.isEmpty else { return false }
+            return media.exists(rel)
+        }
+        let existingUsable = existing.filter(isUsable)
+        var merged: [Attachment] = []
+        for var item in attachments {
+            let oldSameSlot = existing.first { $0.role == item.role && $0.kind == item.kind && $0.sha256 != nil && $0.sha256 == item.sha256 }
+                ?? existing.first { $0.role == item.role && $0.kind == item.kind }
+            if let old = oldSameSlot {
+                if item.transcription.isEmpty { item.transcription = old.transcription }
+                if item.ocrText.isEmpty { item.ocrText = old.ocrText }
+            }
+            if isUsable(item), rank(item.status) >= rank(oldSameSlot?.status ?? "") {
+                merged.append(item)
+            } else if let old = oldSameSlot, isUsable(old) {
+                var keep = old
+                keep.id = nil
+                keep.messageId = messageID
+                merged.append(keep)
+            } else {
+                merged.append(item)
+            }
+        }
+        let mergedSlots = Set(merged.map { $0.role + "|" + $0.kind })
+        for old in existingUsable where !mergedSlots.contains(old.role + "|" + old.kind) {
+            var keep = old
+            keep.id = nil
+            keep.messageId = messageID
+            merged.append(keep)
+        }
         // 清理旧附件及其重试状态（避免 attachment_retry 孤儿记录）
-        if let ids = try? db.query("SELECT id FROM attachment WHERE message_id = ?", [.integer(messageID)]) {
-            for row in ids {
-                try? db.execute("DELETE FROM attachment_retry WHERE attachment_id = ?", [.integer(row.int64(0))])
+        for old in existing {
+            if let id = old.id {
+                try? db.execute("DELETE FROM attachment_retry WHERE attachment_id = ?", [.integer(id)])
             }
         }
         try db.execute("DELETE FROM attachment WHERE message_id = ?", [.integer(messageID)])
-        for var item in attachments {
-            if let sha = item.sha256, let old = preserved["\(sha)|\(item.kind)"] {
-                if item.transcription.isEmpty { item.transcription = old.transcription }
-                if item.ocrText.isEmpty { item.ocrText = old.ocr }
-            }
+        for item in merged {
             try db.execute(
                 """
                 INSERT INTO attachment(message_id, role, kind, sha256, stored_rel_path, size, mime,

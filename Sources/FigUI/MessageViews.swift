@@ -34,11 +34,14 @@ struct AvatarView: View {
 /// 用 AppKit AVPlayerView 替代 SwiftUI 的 VideoPlayer（_AVKit_SwiftUI 在部分 macOS 版本上初始化泛型元数据会导致崩溃）。
 private struct InlineVideoPlayerView: NSViewRepresentable {
     let url: URL
+    var autoplay: Bool = false
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.controlsStyle = .inline
-        view.player = AVPlayer(url: url)
+        let player = AVPlayer(url: url)
+        view.player = player
+        if autoplay { player.play() }
         return view
     }
 
@@ -51,6 +54,30 @@ private struct InlineVideoPlayerView: NSViewRepresentable {
     static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
         nsView.player?.pause()
         nsView.player = nil
+    }
+}
+
+/// 视频弹窗：使用 AppKit AVPlayerView 在大窗口中播放，关闭时自动暂停。
+private struct VideoPlayerSheet: View {
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("视频播放").font(.headline)
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            Divider()
+            InlineVideoPlayerView(url: url, autoplay: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
+        }
+        .frame(width: 900, height: 640)
     }
 }
 
@@ -154,6 +181,16 @@ struct MessageBubbleView: View {
                 .fill(model.highlightedMessageID == message.id ? Color.yellow.opacity(0.22) : Color.clear)
         )
         .id(message.id)
+        .sheet(isPresented: $showVideoPlayer) {
+            if let url = mainVideoURL {
+                VideoPlayerSheet(url: url)
+            }
+        }
+    }
+
+    private var mainVideoURL: URL? {
+        guard let att = message.attachments.first(where: { $0.kind == "video" && $0.status == "present" }) else { return nil }
+        return mediaURL(att)
     }
 
     private var senderName: String {
@@ -269,27 +306,21 @@ struct MessageBubbleView: View {
     @ViewBuilder private var videoView: some View {
         if let att = message.attachments.first(where: { $0.kind == "video" }), att.status == "present", let url = mediaURL(att) {
             VStack(alignment: .leading, spacing: 4) {
-                if showVideoPlayer {
-                    InlineVideoPlayerView(url: url)
-                        .frame(width: 300, height: 180)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                } else {
-                    Button {
-                        showVideoPlayer = true
-                    } label: {
-                        ZStack {
-                            if let thumb = message.attachments.first(where: { $0.role == "thumb" && $0.status == "present" && $0.storedRelPath != nil }), let thumbURL = mediaURL(thumb), let image = NSImage(contentsOf: thumbURL) {
-                                Image(nsImage: image).resizable().scaledToFill().frame(width: 300, height: 180).clipped()
-                            } else {
-                                RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.15)).frame(width: 300, height: 180)
-                            }
-                            Image(systemName: "play.circle.fill").font(.system(size: 46)).foregroundStyle(.white.opacity(0.9))
+                Button {
+                    showVideoPlayer = true
+                } label: {
+                    ZStack {
+                        if let thumb = message.attachments.first(where: { $0.role == "thumb" && $0.status == "present" && $0.storedRelPath != nil }), let thumbURL = mediaURL(thumb), let image = NSImage(contentsOf: thumbURL) {
+                            Image(nsImage: image).resizable().scaledToFill().frame(width: 300, height: 180).clipped()
+                        } else {
+                            RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.15)).frame(width: 300, height: 180)
                         }
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        Image(systemName: "play.circle.fill").font(.system(size: 46)).foregroundStyle(.white.opacity(0.9))
                     }
-                    .buttonStyle(.plain)
-                    .help("点击播放视频")
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
+                .buttonStyle(.plain)
+                .help("点击弹出窗口播放视频")
                 HStack(spacing: 10) {
                     if let ms = att.durationMs, ms > 0 { Text("时长约 \(max(1, ms))s").font(.caption2).foregroundStyle(.secondary) }
                     if let attrs = payload["attrs"] as? [String: Any], let lenStr = attrs["length"] as? String, let expected = Int64(lenStr), expected > 0, att.size < expected {
