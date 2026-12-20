@@ -406,3 +406,58 @@ private func makeTempDir(_ name: String = "fig-test") throws -> URL {
     // 再次调用不应重复恢复
     #expect(try store.recoverFileAndVideoAttachmentsFromCAS() == 0)
 }
+
+
+@Test func clearAllDataRemovesArchivesAndRecordsButKeepsPreferences() throws {
+    let base = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let paths = FigPaths(appSupport: base.appendingPathComponent("support", isDirectory: true))
+    try paths.ensureAppSupport()
+    let config = try ConfigStore(paths: paths)
+    let customRoot = base.appendingPathComponent("custom-root", isDirectory: true)
+    try FileManager.default.createDirectory(at: customRoot, withIntermediateDirectories: true)
+    try config.setString(customRoot.path, for: SettingsKey.storageRoot)
+    try config.setBool(true, for: SettingsKey.syncOfficialAccounts)
+    try config.setBool(true, for: SettingsKey.dataProtectionEnabled)
+    try config.setBool(true, for: SettingsKey.onboardingCompleted)
+    try config.setString("acct-other", for: SettingsKey.lastSelectedAccount)
+    try config.upsertAccount(AccountInfo(accountID: "acct-default", displayName: "默认账号"))
+    try config.upsertAccount(AccountInfo(accountID: "acct-custom", displayName: "自定义账号"))
+    _ = try config.addCloudBackupRecord(CloudBackupRecord(accountID: "acct-default", fileName: "fig-a.zip", mode: "full", size: 10, sha256: "abc"))
+    try config.addPendingCloudDelete(accountID: "acct-default", remotePath: "/fig-backups/fig-a.zip")
+
+    // 默认根目录与其他存储根目录下的归档文件
+    let defaultAccountDir = FigPaths.accountDirectory(root: paths.defaultDataRoot, accountID: "acct-default")
+    let customAccountDir = FigPaths.accountDirectory(root: customRoot, accountID: "acct-custom")
+    let defaultMedia = defaultAccountDir.appendingPathComponent("media/aa/test.jpg")
+    let customMedia = customAccountDir.appendingPathComponent("media/bb/test.mp4")
+    let unrelatedFile = customRoot.appendingPathComponent("keep-me.txt")
+    for dir in [defaultMedia.deletingLastPathComponent(), customMedia.deletingLastPathComponent()] {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    try Data([1, 2, 3]).write(to: defaultMedia)
+    try Data([4, 5, 6]).write(to: customMedia)
+    try Data("keep".utf8).write(to: unrelatedFile)
+    try FileManager.default.createDirectory(at: paths.cacheRoot, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: paths.logsDir, withIntermediateDirectories: true)
+
+    let result = FigDataCleaner.removeAllArchiveDirectories(config: config, paths: paths)
+    #expect(result.errors.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: defaultAccountDir.path))
+    #expect(!FileManager.default.fileExists(atPath: customAccountDir.path))
+    #expect(!FileManager.default.fileExists(atPath: paths.cacheRoot.path))
+    #expect(!FileManager.default.fileExists(atPath: paths.logsDir.path))
+    #expect(FileManager.default.fileExists(atPath: unrelatedFile.path))
+
+    try config.clearAllData()
+    #expect(config.accounts().isEmpty)
+    #expect(config.cloudBackupRecords().isEmpty)
+    #expect(config.pendingCloudDeletes().isEmpty)
+    #expect(config.string(for: SettingsKey.lastSelectedAccount) == nil)
+    #expect(!config.bool(for: SettingsKey.dataProtectionEnabled, default: false))
+    // 偏好设置保留
+    #expect(config.storageRoot.path == customRoot.path)
+    #expect(config.bool(for: SettingsKey.syncOfficialAccounts, default: false))
+    #expect(config.bool(for: SettingsKey.onboardingCompleted, default: false))
+    config.db.close()
+}

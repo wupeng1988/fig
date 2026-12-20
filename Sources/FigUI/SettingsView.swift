@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var remoteRootText = ConfigStore.defaultRemoteRoot
     @State private var tempDirText = ""
     @State private var voiceStatus = VoiceTranscriptionService.locateTool()
+    @State private var showClearDataConfirm = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -255,6 +256,20 @@ struct SettingsView: View {
                         Button("清理未引用媒体") { model.cleanupOrphanMedia() }
                     }
                 }
+                Section("危险操作") {
+                    HStack {
+                        Button(role: .destructive) {
+                            showClearDataConfirm = true
+                        } label: {
+                            Label("清空全部数据…", systemImage: "trash")
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .disabled(model.isBusy || model.isBackingUp)
+                        Text("删除所有账号已同步的聊天记录、媒体文件和云备份记录；不会删除微信原始数据或 fig 设置。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .formStyle(.grouped)
         }
@@ -264,6 +279,9 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $model.showDiagnostics) {
             DiagnosticsView().environmentObject(model)
+        }
+        .sheet(isPresented: $showClearDataConfirm) {
+            ClearAllDataConfirmSheet().environmentObject(model)
         }
         .onAppear {
             retentionText = String(model.cloudRetentionCount)
@@ -286,5 +304,70 @@ struct SettingsView: View {
         if panel.runModal() == .OK, let url = panel.url {
             model.setStorageRoot(url)
         }
+    }
+}
+
+
+/// 清空全部数据的二次确认：第一步说明影响范围，第二步再次确认不可恢复。
+private struct ClearAllDataConfirmSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var step = 1
+    @State private var completionMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: completionMessage == nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    .font(.title)
+                    .foregroundStyle(completionMessage == nil ? .red : .green)
+                Text(completionMessage == nil ? (step == 1 ? "清空全部数据？" : "再次确认：清空全部数据") : "操作完成")
+                    .font(.title3)
+                    .fontWeight(.semibold)
+            }
+            if let completionMessage {
+                Text(completionMessage)
+                    .textSelection(.enabled)
+            } else if step == 1 {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("将删除 fig 中所有账号的归档数据，包括：")
+                    Label("所有聊天记录数据库、搜索索引与附件记录", systemImage: "trash")
+                    Label("已归档的图片、视频、语音、文件等媒体文件", systemImage: "photo.on.rectangle")
+                    Label("云盘备份历史记录与待删除队列", systemImage: "icloud")
+                    Label("账号同步状态与已选会话", systemImage: "person.crop.circle")
+                    Divider()
+                    Text("不会删除：微信原始聊天记录、fig 的偏好设置（存储位置、同步/导出开关、阿里云授权）和微信解密密钥。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("此操作不可撤销。清空后，fig 中已同步的聊天记录、图片、视频、语音和文件将无法从 fig 恢复（除非你有单独的导出文件或云盘备份）。")
+                        .foregroundStyle(.red)
+                    Text("如仍需继续，请点击下方「确认清空全部数据」。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                if completionMessage != nil {
+                    Button("完成") { dismiss() }
+                        .keyboardShortcut(.defaultAction)
+                } else if step == 1 {
+                    Button("继续清空…", role: .destructive) {
+                        step = 2
+                    }
+                } else {
+                    Button("确认清空全部数据", role: .destructive) {
+                        completionMessage = model.clearAllData()
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 520)
     }
 }

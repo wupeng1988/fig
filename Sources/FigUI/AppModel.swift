@@ -1249,6 +1249,65 @@ public final class AppModel: ObservableObject {
         return username
     }
 
+    /// 清空 fig 的全部归档数据：所有账号的聊天记录数据库、媒体文件、云备份历史与队列。
+    /// 不删除微信原始数据，保留 fig 偏好设置（存储位置、同步/导出开关、阿里云授权）和微信解密密钥。
+    @discardableResult
+    public func clearAllData() -> String {
+        guard !isBusy, !isBackingUp else {
+            return "当前有同步或备份任务正在进行，请等待任务结束后再清空数据。"
+        }
+        guard let config else {
+            return "配置尚未加载，无法清空数据。"
+        }
+        store?.db.close()
+        store = nil
+        sessionPasswords.removeAll()
+        let cleanup = FigDataCleaner.removeAllArchiveDirectories(config: config, paths: paths)
+        do {
+            try config.clearAllData()
+        } catch {
+            return "清空配置记录失败：\(error.localizedDescription)"
+        }
+        // 重置内存中的界面状态
+        selectedConversationID = nil
+        selectedConversationIDs = []
+        messages = []
+        conversations = []
+        showSearchResults = false
+        showingOfficialGroup = false
+        searchQuery = ""
+        filterText = ""
+        searchResults = []
+        highlightedMessageID = nil
+        scrollToMessageID = nil
+        previewImage = nil
+        showImagePreview = false
+        diagnosticsText = ""
+        pendingPasswordAccountID = nil
+        needsPassword = false
+        passwordErrorMessage = nil
+        storageUnavailableMessage = nil
+        cloudRecords = []
+        dataProtectionEnabled = false
+        selectedAccountID = ""
+
+        refreshAccounts()
+        if let first = accounts.first {
+            selectedAccountID = first.accountID
+            openSelectedAccount()
+        }
+        updateStorageInfo()
+
+        let message: String
+        if cleanup.errors.isEmpty {
+            message = "已清空全部数据。"
+        } else {
+            message = "配置与已能删除的数据已清空，但以下文件未能删除：\n" + cleanup.errors.joined(separator: "\n")
+        }
+        appendLog(message)
+        return message
+    }
+
     public func cleanupOrphanMedia() {
         guard let store else {
             presentError("当前账号数据尚未打开。")
