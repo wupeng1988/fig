@@ -26,9 +26,12 @@ if [[ -f "$ROOT/vendor/silk2wav" ]]; then
   cp "$ROOT/vendor/silk2wav" "$APP/Contents/Resources/silk2wav"
   chmod +x "$APP/Contents/Resources/silk2wav"
 fi
-if [[ -f "$ROOT/vendor/AppIcon.icns" ]]; then
-  cp "$ROOT/vendor/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+if [[ ! -s "$ROOT/vendor/AppIcon.icns" ]]; then
+  echo "错误：缺少应用图标 vendor/AppIcon.icns（否则生成的 fig.app 会显示默认空白图标）" >&2
+  exit 1
 fi
+cp -f "$ROOT/vendor/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+[[ -s "$APP/Contents/Resources/AppIcon.icns" ]] || { echo "错误：复制 AppIcon.icns 失败" >&2; exit 1; }
 if [[ -f "$ROOT/vendor/ffmpeg/ffmpeg" ]]; then
   cp "$ROOT/vendor/ffmpeg/ffmpeg" "$APP/Contents/Resources/ffmpeg"
   chmod +x "$APP/Contents/Resources/ffmpeg"
@@ -77,7 +80,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>fig</string>
   <key>CFBundleDisplayName</key><string>fig 微信聊天归档</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -90,4 +93,14 @@ PLIST
 
 xattr -cr "$APP" 2>/dev/null || true
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+
+# 刷新 LaunchServices/Finder 的图标与 Bundle 缓存，避免原地重建后偶发显示空白图标
+touch "$APP"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+fi
+if pgrep -f "$APP/Contents/MacOS/fig" >/dev/null 2>&1; then
+  echo "提示：检测到旧 fig.app 仍在运行；若界面或图标未刷新，请退出后重新打开。" >&2
+fi
 echo "完成: $APP"
