@@ -1048,3 +1048,34 @@ private func makeFakeWxCli(in dir: URL) throws -> WxCliTool {
     #expect(thumbAtt.status == "present")
     #expect(try Data(contentsOf: store.media.url(for: try #require(thumbAtt.storedRelPath))) == thumb)
 }
+
+@Test func syncSkipsDuplicateAfterLocalIDsResetByRemigration() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    try fixture.insertMessage(username: friend, localID: 1, serverID: 777, rawType: 1, sortSeq: 1000, content: "hello")
+    var report = try fixture.sync()
+    #expect(report.messagesInserted == 1)
+
+    // 模拟微信删除聊天记录后重新迁移：同一条消息 server_id 不变，但 local_id 变成新的 5
+    try fixture.deleteMessage(username: friend, localID: 1)
+    try fixture.insertMessage(username: friend, localID: 5, serverID: 777, rawType: 1, sortSeq: 1000, content: "hello")
+    report = try fixture.sync()
+    #expect(report.messagesInserted == 0)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    #expect(try store.totalMessageCount() == 1)
+
+    // 同时清理已经存在的重复数据（模拟老版本遗留）
+    try fixture.insertMessage(username: friend, localID: 6, serverID: 777, rawType: 1, sortSeq: 1000, content: "hello")
+    // 直接插入会因 server_id 被判重复而跳过；通过 deduplicate 接口验证已有重复可被清理
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_dup", localID: 99, serverID: "777", sortSeq: 1000, createTime: 1000, rawType: 1, contentHash: "dup")
+    let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+    _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "text", typeBase: 1, senderUsername: friend, direction: "incoming", payloadJSON: "{}", searchText: "hello"))
+    #expect(try store.totalMessageCount() == 2)
+    #expect(try store.deduplicateMessages(conversationID: convID) == 1)
+    #expect(try store.totalMessageCount() == 1)
+}

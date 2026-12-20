@@ -1198,3 +1198,135 @@ extension ArchiveStore {
         return (removedFiles, removedBytes)
     }
 }
+
+extension ArchiveStore {
+    /// 稳定的消息去重键：优先 server_id；无 server_id 时用 sort_seq/create_time/type/sender 组合。
+    public static func messageDedupKey(serverID: String, sortSeq: Int64, createTime: Int64, rawType: Int64, senderUsername: String) -> String? {
+        let sid = serverID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sid.isEmpty && sid != "0" { return "sid:\(sid)" }
+        if sortSeq > 0 || createTime > 0 {
+            return "fb:\(sortSeq)|\(createTime)|\(rawType)|\(senderUsername)"
+        }
+        return nil
+    }
+
+    /// 查找同一会话中已经存在的同源消息（用于重新迁移后 local_id 变化时去重）。
+    public func findExistingMessageID(
+        conversationID: Int64,
+        serverID: String,
+        sortSeq: Int64,
+        createTime: Int64,
+        rawType: Int64,
+        senderUsername: String
+    ) throws -> Int64? {
+        let sid = serverID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sid.isEmpty && sid != "0" {
+            if let row = try db.queryOne(
+                "SELECT id FROM message WHERE conversation_id = ? AND server_id = ? LIMIT 1",
+                [.integer(conversationID), .text(sid)]
+            ) { return row.int64(0) }
+            return nil
+        }
+        guard sortSeq > 0 || createTime > 0 else { return nil }
+        let row = try db.queryOne(
+            """
+            SELECT id FROM message
+            WHERE conversation_id = ? AND sort_seq = ? AND create_time = ? AND type_raw = ? AND sender_username = ?
+              AND (server_id = '' OR server_id = '0')
+            LIMIT 1
+            """,
+            [.integer(conversationID), .integer(sortSeq), .integer(createTime), .integer(rawType), .text(senderUsername)]
+        )
+        return row?.int64(0)
+    }
+
+    /// 清理同一会话中 server_id（或回退键）相同的重复消息，尽量保留已有可用附件。
+    @discardableResult
+    public func deduplicateMessages(conversationID: Int64? = nil) throws -> Int {
+        var sql = "SELECT id, conversation_id, server_id, sort_seq, create_time, type_raw, sender_username FROM message"
+        var params: [SQLiteValue] = []
+        if let conversationID {
+            sql += " WHERE conversation_id = ?"
+            params.append(.integer(conversationID))
+        }
+        sql += " ORDER BY id ASC"
+        let rows = try db.query(sql, params)
+        struct RowInfo {
+            let id: Int64
+            let conversationID: Int64
+            let key: String
+        }
+        var groups: [String: [RowInfo]] = [:]
+        for row in rows {
+            let id = row.int64(0)
+            guard let key = Self.messageDedupKey(
+                serverID: row.stringValue(2), sortSeq: row.int64(3), createTime: row.int64(4),
+                rawType: row.int64(5), senderUsername: row.stringValue(6)
+            ) else { continue }
+            let composite = "\(row.int64(1))|\(key)"
+            groups[composite, default: []].append(RowInfo(id: id, conversationID: row.int64(1), key: key))
+        }
+        var removed = 0
+        try db.transaction {
+            for (_, group) in groups where group.count > 1 {
+                let keeper = try pickKeeper(from: group.map(\.id))
+                for dropped in group.map(\.id) where dropped != keeper {
+                    try mergeMessageAttachments(from: dropped, to: keeper)
+                    try db.execute("DELETE FROM message_fts WHERE message_id = ?", [.integer(dropped)])
+                    try db.execute("DELETE FROM search_document WHERE message_id = ?", [.integer(dropped)])
+                    let sourceRow = try db.queryOne("SELECT source_message_id FROM message WHERE id = ?", [.integer(dropped)])
+                    try db.execute("DELETE FROM message WHERE id = ?", [.integer(dropped)])
+                    if let sid = sourceRow?.int64(0) {
+                        try db.execute("DELETE FROM source_message WHERE id = ?", [.integer(sid)])
+                    }
+                    removed += 1
+                }
+            }
+        }
+        return removed
+    }
+
+    private func pickKeeper(from ids: [Int64]) throws -> Int64 {
+        var bestID = ids[0]
+        var bestScore = -1
+        for id in ids {
+            let usable = try db.queryOne(
+                "SELECT COUNT(*) FROM attachment WHERE message_id = ? AND status IN ('present','thumb')",
+                [.integer(id)]
+            )?.int64(0) ?? 0
+            let score = Int(usable)
+            if score > bestScore {
+                bestScore = score
+                bestID = id
+            }
+        }
+        return bestID
+    }
+
+    private func mergeMessageAttachments(from droppedID: Int64, to keeperID: Int64) throws {
+        let dropped = try db.query("SELECT id, role, kind, status, stored_rel_path FROM attachment WHERE message_id = ?", [.integer(droppedID)])
+        for row in dropped {
+            let attID = row.int64(0)
+            let role = row.stringValue(1)
+            let kind = row.stringValue(2)
+            let status = row.stringValue(3)
+            let usable = status == "present" || status == "thumb"
+            let keeperExisting = try db.query(
+                "SELECT id, status FROM attachment WHERE message_id = ? AND role = ? AND kind = ?",
+                [.integer(keeperID), .text(role), .text(kind)]
+            )
+            let keeperHasUsable = keeperExisting.contains { ($0.stringValue(1) == "present" || $0.stringValue(1) == "thumb") }
+            if usable && !keeperHasUsable {
+                // 删除 keeper 上同类型但不可用的旧附件，再移入可用附件
+                for existing in keeperExisting {
+                    try? db.execute("DELETE FROM attachment_retry WHERE attachment_id = ?", [.integer(existing.int64(0))])
+                    try db.execute("DELETE FROM attachment WHERE id = ?", [.integer(existing.int64(0))])
+                }
+                try db.execute("UPDATE attachment SET message_id = ? WHERE id = ?", [.integer(keeperID), .integer(attID)])
+            } else {
+                try? db.execute("DELETE FROM attachment_retry WHERE attachment_id = ?", [.integer(attID)])
+                try db.execute("DELETE FROM attachment WHERE id = ?", [.integer(attID)])
+            }
+        }
+    }
+}

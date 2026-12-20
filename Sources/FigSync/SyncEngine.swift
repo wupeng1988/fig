@@ -147,6 +147,9 @@ public final class SyncEngine {
                 }
             }
 
+            let deduped = (try? store.deduplicateMessages()) ?? 0
+            if deduped > 0 { log("已清理重复消息 \(deduped) 条") }
+
             log("读取会话列表…")
             let sessions = try reader.readSessions()
             let tableIndex = try reader.messageTableIndex()
@@ -485,7 +488,26 @@ public final class SyncEngine {
         let decoder = MessageDecoder(selfUsername: selfUsername)
         var prepared: [(row: SourceMessageRow, decoded: DecodedMessage)] = []
         prepared.reserveCapacity(batch.count)
+        var batchKeys = Set<String>()
         for row in batch {
+            if let dedupKey = ArchiveStore.messageDedupKey(
+                serverID: row.serverID, sortSeq: row.sortSeq, createTime: row.createTime,
+                rawType: row.rawType, senderUsername: row.senderUsername
+            ) {
+                if !batchKeys.insert(dedupKey).inserted {
+                    stats.seen += 1
+                    continue
+                }
+                if (try? store.findExistingMessageID(
+                    conversationID: conversationID, serverID: row.serverID,
+                    sortSeq: row.sortSeq, createTime: row.createTime,
+                    rawType: row.rawType, senderUsername: row.senderUsername
+                )) != nil {
+                    // 微信删除后重新迁移会分配新的 local_id，但 server_id/时间不变；跳过重复插入
+                    stats.seen += 1
+                    continue
+                }
+            }
             var decoded = decoder.decode(row)
             if options.resolveMedia && !decoded.attachments.isEmpty {
                 decoded.attachments = mediaResolver.resolve(attachments: decoded.attachments, message: row)

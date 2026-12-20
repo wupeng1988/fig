@@ -304,3 +304,26 @@ private func makeTempDir(_ name: String = "fig-test") throws -> URL {
     #expect(try reopened.totalMessageCount() == 2)
     reopened.db.close()
 }
+
+@Test func deduplicateMessagesByServerIDKeepsUsableAttachments() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    func addMessage(localID: Int64, serverID: String, hash: String, attachmentStatus: String?) throws {
+        let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: localID, serverID: serverID, sortSeq: 1000, createTime: 1000, rawType: 3, contentHash: hash)
+        let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+        let att = attachmentStatus.map { Attachment(kind: "image", sha256: "sha-old", storedRelPath: "media/xx/sha-old.jpg", size: 10, mime: "image/jpeg", status: $0) }
+        _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "image", typeBase: 3, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "重复消息测试", attachments: att.map { [$0] } ?? []))
+    }
+    try addMessage(localID: 1, serverID: "777888", hash: "h1", attachmentStatus: "present")
+    try addMessage(localID: 2, serverID: "777888", hash: "h2", attachmentStatus: "missing")
+    #expect(try store.totalMessageCount() == 2)
+    let removed = try store.deduplicateMessages()
+    #expect(removed == 1)
+    #expect(try store.totalMessageCount() == 1)
+    #expect(try store.db.queryOne("SELECT COUNT(*) FROM source_message")?.int64(0) == 1)
+    let msg = try #require(try store.allMessages(conversationID: convID).first)
+    #expect(msg.attachments.first?.status == "present")
+    #expect(try store.search(query: "重复消息测试").count == 1)
+}

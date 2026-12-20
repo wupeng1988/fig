@@ -31,6 +31,29 @@ struct AvatarView: View {
     }
 }
 
+/// 用 AppKit AVPlayerView 替代 SwiftUI 的 VideoPlayer（_AVKit_SwiftUI 在部分 macOS 版本上初始化泛型元数据会导致崩溃）。
+private struct InlineVideoPlayerView: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.player = AVPlayer(url: url)
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if let asset = nsView.player?.currentItem?.asset as? AVURLAsset, asset.url != url {
+            nsView.player = AVPlayer(url: url)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
+        nsView.player?.pause()
+        nsView.player = nil
+    }
+}
+
 private final class BubbleImageCache {
     static let shared = NSCache<NSString, NSImage>()
 }
@@ -247,7 +270,7 @@ struct MessageBubbleView: View {
         if let att = message.attachments.first(where: { $0.kind == "video" }), att.status == "present", let url = mediaURL(att) {
             VStack(alignment: .leading, spacing: 4) {
                 if showVideoPlayer {
-                    VideoPlayer(player: AVPlayer(url: url))
+                    InlineVideoPlayerView(url: url)
                         .frame(width: 300, height: 180)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 } else {
