@@ -416,7 +416,7 @@ public final class SyncEngine {
             let resolvedList = mediaResolver.resolve(attachments: [item.attachment], message: stub)
             guard var first = resolvedList.first else { continue }
             retried += 1
-            if first.status == "present" && item.attachment.status != "present" { recovered += 1 }
+            if first.status == "present" && (item.attachment.status != "present" || corruptAttachmentIDs.contains(attachmentID)) { recovered += 1 }
             if first.status == "thumb" && item.attachment.status != "thumb" && item.attachment.status != "present" { recovered += 1 }
             // 对于损坏的 present 附件，如果本次无法解析成功，则回退为 missing 以便 UI 显示占位
             if first.status != "present" && item.attachment.status == "present" {
