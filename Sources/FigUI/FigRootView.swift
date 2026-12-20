@@ -1,4 +1,5 @@
 import FigCore
+import FigSync
 import SwiftUI
 
 public struct FigRootView: View {
@@ -28,10 +29,6 @@ public struct FigRootView: View {
         }
         .sheet(isPresented: $showAttachments) {
             AttachmentBrowserView().environmentObject(model)
-        }
-        .sheet(isPresented: $model.showImagePreview) {
-            ImagePreviewSheet()
-                .environmentObject(model)
         }
         .sheet(isPresented: $model.showOnboarding) {
             OnboardingView()
@@ -134,6 +131,9 @@ public struct FigRootView: View {
                 }
                 .labelStyle(.titleAndIcon)
                 .disabled(model.selectedConversationIDs.isEmpty)
+            }
+            if model.isBusy {
+                syncProgressSection
             }
             TextField("筛选会话（名称 / 摘要）", text: $model.filterText)
                 .textFieldStyle(.roundedBorder)
@@ -281,34 +281,68 @@ public struct FigRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var sidebarFooter: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if model.isBusy {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let p = model.syncProgress, p.conversationTotal > 0 {
-                        ProgressView(value: Double(max(0, min(p.conversationIndex, p.conversationTotal))), total: Double(p.conversationTotal))
-                    } else {
-                        ProgressView().controlSize(.small)
-                    }
-                    HStack(spacing: 8) {
-                        Text(model.busyMessage.isEmpty ? "处理中…" : model.busyMessage)
+    @ViewBuilder private var syncProgressSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let p = model.syncProgress, let fraction = p.overallProgress {
+                ProgressView(value: min(1, max(0, fraction)), total: 1)
+                    .progressViewStyle(.linear)
+                HStack(spacing: 8) {
+                    Text(model.busyMessage.isEmpty ? "同步中…" : model.busyMessage)
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(Int((fraction * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if model.isSyncing {
+                        Button("取消同步") { model.cancelSync() }
+                            .buttonStyle(.link)
                             .font(.caption)
-                            .lineLimit(1)
-                        Spacer()
-                        if model.isSyncing {
-                            Button("取消同步") { model.cancelSync() }
-                                .buttonStyle(.link)
-                                .font(.caption)
-                        }
                     }
-                    if let p = model.syncProgress, p.conversationTotal > 0 {
-                        Text("会话 \(p.conversationIndex)/\(p.conversationTotal) · 消息 \(p.messagesProcessed) · 附件 \(p.attachmentsStored) · 缺失 \(p.attachmentsMissing)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                }
+                let detail = progressDetailText(p)
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(model.busyMessage.isEmpty ? "处理中…" : model.busyMessage)
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    if model.isSyncing {
+                        Button("取消同步") { model.cancelSync() }
+                            .buttonStyle(.link)
+                            .font(.caption)
                     }
                 }
             }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+    }
+
+    private func progressDetailText(_ p: SyncProgress) -> String {
+        if p.conversationTotal > 0 && (p.phase == "sync" || p.phase == "done") {
+            var parts = ["会话 \(p.conversationIndex)/\(p.conversationTotal)"]
+            if p.itemTotal > 0 { parts.append("当前消息 \(p.itemIndex)/\(p.itemTotal)") }
+            parts.append("已处理消息 \(p.messagesProcessed)")
+            if p.attachmentsStored > 0 { parts.append("附件 \(p.attachmentsStored)") }
+            if p.attachmentsMissing > 0 { parts.append("缺失 \(p.attachmentsMissing)") }
+            return parts.joined(separator: " · ")
+        }
+        if p.itemTotal > 0 {
+            return "进度 \(p.itemIndex)/\(p.itemTotal)"
+        }
+        return ""
+    }
+
+    private var sidebarFooter: some View {
+        VStack(alignment: .leading, spacing: 6) {
             if model.isBackingUp {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

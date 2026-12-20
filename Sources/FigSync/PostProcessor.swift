@@ -107,7 +107,8 @@ public enum PostProcessor {
         voiceEnabled: Bool = true,
         ocrEnabled: Bool = true,
         limit: Int = 100,
-        log: (String) -> Void = { _ in }
+        log: (String) -> Void = { _ in },
+        progress: (_ message: String, _ index: Int, _ total: Int) -> Void = { _, _, _ in }
     ) -> PostProcessReport {
         var report = PostProcessReport()
         if voiceEnabled {
@@ -118,7 +119,10 @@ public enum PostProcessor {
                     "SELECT id, stored_rel_path FROM attachment WHERE kind = 'voice' AND status = 'present' AND transcription = '' AND stored_rel_path IS NOT NULL LIMIT ?",
                     [.integer(Int64(limit))]
                 )) ?? []
-                for row in rows {
+                if !rows.isEmpty {
+                    progress("正在语音转文字（0/\(rows.count)）…", 0, rows.count)
+                }
+                for (index, row) in rows.enumerated() {
                     let id = row.int64(0)
                     let rel = row.stringValue(1)
                     let url = store.media.url(for: rel)
@@ -128,6 +132,7 @@ public enum PostProcessor {
                     } else {
                         report.skipped += 1
                     }
+                    progress("正在语音转文字（\(index + 1)/\(rows.count)）…", index + 1, rows.count)
                 }
             }
         }
@@ -136,7 +141,10 @@ public enum PostProcessor {
                 "SELECT id, stored_rel_path FROM attachment WHERE kind = 'image' AND status = 'present' AND ocr_text = '' AND stored_rel_path IS NOT NULL LIMIT ?",
                 [.integer(Int64(limit))]
             )) ?? []
-            for row in rows {
+            if !rows.isEmpty {
+                progress("正在图片文字识别（0/\(rows.count)）…", 0, rows.count)
+            }
+            for (index, row) in rows.enumerated() {
                 let id = row.int64(0)
                 let rel = row.stringValue(1)
                 let url = store.media.url(for: rel)
@@ -146,6 +154,7 @@ public enum PostProcessor {
                 } else {
                     report.skipped += 1
                 }
+                progress("正在图片文字识别（\(index + 1)/\(rows.count)）…", index + 1, rows.count)
             }
         }
         return report

@@ -61,9 +61,6 @@ public final class AppModel: ObservableObject {
     // 弹窗
     @Published public var alertMessage = ""
     @Published public var showAlert = false
-    @Published public var previewImage: NSImage?
-    @Published public var previewTitle = "图片预览"
-    @Published public var showImagePreview = false
 
     // 设置镜像
     @Published public var syncOfficialAccounts = false
@@ -720,7 +717,12 @@ public final class AppModel: ObservableObject {
                 )
                 if voiceEnabled || ocrEnabled {
                     progress(SyncProgress(phase: "post", message: "正在处理语音转写与图片 OCR…"))
-                    let post = PostProcessor.run(store: engine.store, voiceEnabled: voiceEnabled, ocrEnabled: ocrEnabled, log: log)
+                    let post = PostProcessor.run(
+                        store: engine.store, voiceEnabled: voiceEnabled, ocrEnabled: ocrEnabled, log: log,
+                        progress: { message, index, total in
+                            progress(SyncProgress(phase: "post", message: message, itemIndex: index, itemTotal: total))
+                        }
+                    )
                     log("后处理：语音转写 \(post.transcribedVoices)，图片 OCR \(post.ocrImages)")
                 }
                 await MainActor.run { [weak self] in
@@ -1259,6 +1261,7 @@ public final class AppModel: ObservableObject {
         guard let config else {
             return "配置尚未加载，无法清空数据。"
         }
+        PreviewWindowManager.shared.closeAll()
         store?.db.close()
         store = nil
         sessionPasswords.removeAll()
@@ -1280,8 +1283,6 @@ public final class AppModel: ObservableObject {
         searchResults = []
         highlightedMessageID = nil
         scrollToMessageID = nil
-        previewImage = nil
-        showImagePreview = false
         diagnosticsText = ""
         pendingPasswordAccountID = nil
         needsPassword = false
@@ -1363,10 +1364,14 @@ public final class AppModel: ObservableObject {
     }
 
     public func showImagePreview(url: URL, title: String = "图片预览") {
-        guard let image = NSImage(contentsOf: url) else { return }
-        previewImage = image
-        previewTitle = title
-        showImagePreview = true
+        PreviewWindowManager.shared.showImageGallery(
+            entries: [PreviewImageEntry(url: url, title: title)],
+            startIndex: 0
+        )
+    }
+
+    public func showVideoPreview(url: URL) {
+        PreviewWindowManager.shared.showVideo(url: url)
     }
 
     public func openFile(_ url: URL) {

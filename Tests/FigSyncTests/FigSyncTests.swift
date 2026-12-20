@@ -1079,3 +1079,19 @@ private func makeFakeWxCli(in dir: URL) throws -> WxCliTool {
     #expect(try store.deduplicateMessages(conversationID: convID) == 1)
     #expect(try store.totalMessageCount() == 1)
 }
+
+
+@Test func syncProgressOverallFractionCalculations() {
+    let mid = SyncProgress(phase: "sync", message: "", conversationIndex: 2, conversationTotal: 4, phaseFraction: 0.5)
+    let fraction = mid.overallProgress ?? -1
+    #expect(abs(fraction - 0.375) < 0.0001)
+    let start = SyncProgress(phase: "sync", message: "", conversationIndex: 1, conversationTotal: 4, phaseFraction: 0)
+    #expect(start.overallProgress == 0)
+    let done = SyncProgress(phase: "done", message: "", conversationIndex: 4, conversationTotal: 4, phaseFraction: 1)
+    #expect(done.overallProgress == 1)
+    let reparse = SyncProgress(phase: "reparse", message: "", itemIndex: 5, itemTotal: 10)
+    #expect(reparse.overallProgress == 0.5)
+    let retry = SyncProgress(phase: "retry", message: "", itemIndex: 20, itemTotal: 40)
+    #expect(retry.overallProgress == 0.5)
+    #expect(SyncProgress(phase: "prepare", message: "").overallProgress == nil)
+}

@@ -27,13 +27,24 @@ public struct SyncOptions: Sendable {
 public struct SyncProgress: Sendable {
     public var phase: String
     public var message: String
+    /// 当前正在处理的会话序号（从 1 开始）
     public var conversationIndex: Int
     public var conversationTotal: Int
     public var messagesProcessed: Int
     public var attachmentsStored: Int
     public var attachmentsMissing: Int
+    /// 当前会话/当前阶段内的完成比例（0...1）
+    public var phaseFraction: Double
+    /// 当前会话/当前阶段已处理条目数与总数（用于显示消息进度）
+    public var itemIndex: Int
+    public var itemTotal: Int
 
-    public init(phase: String, message: String, conversationIndex: Int = 0, conversationTotal: Int = 0, messagesProcessed: Int = 0, attachmentsStored: Int = 0, attachmentsMissing: Int = 0) {
+    public init(
+        phase: String, message: String,
+        conversationIndex: Int = 0, conversationTotal: Int = 0,
+        messagesProcessed: Int = 0, attachmentsStored: Int = 0, attachmentsMissing: Int = 0,
+        phaseFraction: Double = 0, itemIndex: Int = 0, itemTotal: Int = 0
+    ) {
         self.phase = phase
         self.message = message
         self.conversationIndex = conversationIndex
@@ -41,6 +52,22 @@ public struct SyncProgress: Sendable {
         self.messagesProcessed = messagesProcessed
         self.attachmentsStored = attachmentsStored
         self.attachmentsMissing = attachmentsMissing
+        self.phaseFraction = phaseFraction
+        self.itemIndex = itemIndex
+        self.itemTotal = itemTotal
+    }
+
+    /// 0...1 的总体进度；无法估算（如准备密钥阶段）时返回 nil，由界面显示不确定进度。
+    public var overallProgress: Double? {
+        if conversationTotal > 0, phase == "sync" || phase == "done" {
+            if phase == "done" { return 1 }
+            let completed = Double(max(0, conversationIndex - 1)) + min(1, max(0, phaseFraction))
+            return min(1, max(0, completed / Double(conversationTotal)))
+        }
+        if itemTotal > 0 {
+            return min(1, max(0, Double(itemIndex) / Double(itemTotal)))
+        }
+        return nil
     }
 }
 
@@ -186,6 +213,18 @@ public final class SyncEngine {
             }
             report.conversationsTotal = syncable.count
             log("共 \(syncable.count) 个会话需要同步")
+            if syncable.isEmpty {
+                progress(SyncProgress(phase: "sync", message: "没有需要同步的会话", conversationIndex: 0, conversationTotal: 0, phaseFraction: 1))
+            } else {
+                progress(SyncProgress(
+                    phase: "sync", message: "准备同步 \(syncable.count) 个会话…",
+                    conversationIndex: 0, conversationTotal: syncable.count,
+                    messagesProcessed: report.messagesSeen,
+                    attachmentsStored: report.attachmentsStored,
+                    attachmentsMissing: report.attachmentsMissing,
+                    phaseFraction: 0
+                ))
+            }
 
             for (index, item) in syncable.enumerated() {
                 if isCancelled() {
@@ -209,16 +248,32 @@ public final class SyncEngine {
                     conversationIndex: index + 1, conversationTotal: syncable.count,
                     messagesProcessed: report.messagesSeen,
                     attachmentsStored: report.attachmentsStored,
-                    attachmentsMissing: report.attachmentsMissing
+                    attachmentsMissing: report.attachmentsMissing,
+                    phaseFraction: 0
                 ))
+                func emitConversationProgress(processed: Int, total: Int) {
+                    let fraction = total > 0 ? min(1, max(0, Double(processed) / Double(total))) : 1
+                    let suffix = total > 0 ? "（\(processed)/\(total)）" : ""
+                    progress(SyncProgress(
+                        phase: "sync", message: "正在同步：\(conversation.displayName)\(suffix)",
+                        conversationIndex: index + 1, conversationTotal: syncable.count,
+                        messagesProcessed: report.messagesSeen,
+                        attachmentsStored: report.attachmentsStored,
+                        attachmentsMissing: report.attachmentsMissing,
+                        phaseFraction: fraction, itemIndex: processed, itemTotal: total
+                    ))
+                }
                 do {
                     let rows = try reader.readMessages(for: session.username, after: readCursor)
                     log("会话 \(conversation.displayName)：读取到 \(rows.count) 条消息")
+                    let totalRows = rows.count
+                    var processedRows = 0
                     var batch: [SourceMessageRow] = []
                     batch.reserveCapacity(options.batchSize)
                     for row in rows {
                         batch.append(row)
                         if batch.count >= options.batchSize {
+                            let batchCount = batch.count
                             let stats = try processBatch(
                                 batch, conversationID: conversationID, options: options,
                                 cursor: &cursor
@@ -228,7 +283,9 @@ public final class SyncEngine {
                             report.messagesUpdated += stats.updated
                             report.attachmentsStored += stats.attachmentsStored
                             report.attachmentsMissing += stats.attachmentsMissing
+                            processedRows += batchCount
                             batch.removeAll(keepingCapacity: true)
+                            emitConversationProgress(processed: processedRows, total: totalRows)
                             if isCancelled() {
                                 cancelled = true
                                 throw FigError.cancelled
@@ -236,6 +293,7 @@ public final class SyncEngine {
                         }
                     }
                     if !batch.isEmpty {
+                        let batchCount = batch.count
                         let stats = try processBatch(
                             batch, conversationID: conversationID, options: options,
                             cursor: &cursor
@@ -245,6 +303,12 @@ public final class SyncEngine {
                         report.messagesUpdated += stats.updated
                         report.attachmentsStored += stats.attachmentsStored
                         report.attachmentsMissing += stats.attachmentsMissing
+                        processedRows += batchCount
+                    }
+                    if totalRows == 0 {
+                        emitConversationProgress(processed: 0, total: 0)
+                    } else {
+                        emitConversationProgress(processed: processedRows, total: totalRows)
                     }
                     cursor.lastSyncedAt = Int64(Date().timeIntervalSince1970)
                     cursor.backfillDone = true
@@ -297,7 +361,8 @@ public final class SyncEngine {
             conversationIndex: report.conversationsSynced, conversationTotal: report.conversationsTotal,
             messagesProcessed: report.messagesSeen,
             attachmentsStored: report.attachmentsStored,
-            attachmentsMissing: report.attachmentsMissing
+            attachmentsMissing: report.attachmentsMissing,
+            phaseFraction: 1
         ))
         return report
     }
@@ -324,7 +389,7 @@ public final class SyncEngine {
         )
         guard !rows.isEmpty else { return 0 }
         log("发现 \(rows.count) 条旧版本解析的消息，正在按当前规则重新解析…")
-        progress(SyncProgress(phase: "reparse", message: "正在重新解析旧消息（\(rows.count) 条）…"))
+        progress(SyncProgress(phase: "reparse", message: "正在重新解析旧消息（0/\(rows.count) 条）…", itemIndex: 0, itemTotal: rows.count))
         let decoder = MessageDecoder(selfUsername: selfUsername)
         var count = 0
         for row in rows {
@@ -358,6 +423,12 @@ public final class SyncEngine {
             }
             _ = try store.upsertMessage(conversationID: conversationID, sourceMessageID: sourceMessageID, raw: raw, decoded: decoded)
             count += 1
+            if count % 25 == 0 || count == rows.count {
+                progress(SyncProgress(
+                    phase: "reparse", message: "正在重新解析旧消息（\(count)/\(rows.count) 条）…",
+                    itemIndex: count, itemTotal: rows.count
+                ))
+            }
         }
         log("已重新解析 \(count) 条消息")
         return count
@@ -404,11 +475,17 @@ public final class SyncEngine {
         let pending = filteredMissing + invalidPresent + incompleteVideos
         guard !pending.isEmpty else { return (0, 0) }
         log("发现 \(missing.count) 个缺失/失败附件、\(invalidPresent.count) 个损坏图片，正在重试解析…")
-        progress(SyncProgress(phase: "retry", message: "正在重试缺失/损坏附件（\(pending.count) 个）…"))
+        progress(SyncProgress(phase: "retry", message: "正在重试缺失/损坏附件（0/\(pending.count) 个）…", itemIndex: 0, itemTotal: pending.count))
         var retried = 0
         var recovered = 0
-        for item in pending {
+        for (pendingIndex, item) in pending.enumerated() {
             if isCancelled() { throw FigError.cancelled }
+            if (pendingIndex + 1) % 5 == 0 || pendingIndex + 1 == pending.count {
+                progress(SyncProgress(
+                    phase: "retry", message: "正在重试缺失/损坏附件（\(pendingIndex + 1)/\(pending.count) 个）…",
+                    itemIndex: pendingIndex + 1, itemTotal: pending.count
+                ))
+            }
             guard let attachmentID = item.attachment.id else { continue }
             if corruptAttachmentIDs.contains(attachmentID), let rel = item.attachment.storedRelPath {
                 // 删除损坏的 CAS 文件，避免内容寻址写入时因同名文件存在而跳过

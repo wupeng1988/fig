@@ -31,56 +31,6 @@ struct AvatarView: View {
     }
 }
 
-/// 用 AppKit AVPlayerView 替代 SwiftUI 的 VideoPlayer（_AVKit_SwiftUI 在部分 macOS 版本上初始化泛型元数据会导致崩溃）。
-private struct InlineVideoPlayerView: NSViewRepresentable {
-    let url: URL
-    var autoplay: Bool = false
-
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.controlsStyle = .inline
-        let player = AVPlayer(url: url)
-        view.player = player
-        if autoplay { player.play() }
-        return view
-    }
-
-    func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        if let asset = nsView.player?.currentItem?.asset as? AVURLAsset, asset.url != url {
-            nsView.player = AVPlayer(url: url)
-        }
-    }
-
-    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
-        nsView.player?.pause()
-        nsView.player = nil
-    }
-}
-
-/// 视频弹窗：使用 AppKit AVPlayerView 在大窗口中播放，关闭时自动暂停。
-private struct VideoPlayerSheet: View {
-    let url: URL
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("视频播放").font(.headline)
-                Spacer()
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            Divider()
-            InlineVideoPlayerView(url: url, autoplay: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black)
-        }
-        .frame(width: 900, height: 640)
-    }
-}
-
 private final class BubbleImageCache {
     static let shared = NSCache<NSString, NSImage>()
 }
@@ -136,7 +86,6 @@ struct MessageBubbleView: View {
     let conversation: Conversation
     @StateObject private var audioPlayer = AudioPlayerModel()
     @State private var showRaw = false
-    @State private var showVideoPlayer = false
 
     private var payload: [String: Any] { FigFormat.payload(message.payloadJSON) }
 
@@ -181,16 +130,6 @@ struct MessageBubbleView: View {
                 .fill(model.highlightedMessageID == message.id ? Color.yellow.opacity(0.22) : Color.clear)
         )
         .id(message.id)
-        .sheet(isPresented: $showVideoPlayer) {
-            if let url = mainVideoURL {
-                VideoPlayerSheet(url: url)
-            }
-        }
-    }
-
-    private var mainVideoURL: URL? {
-        guard let att = message.attachments.first(where: { $0.kind == "video" && $0.status == "present" }) else { return nil }
-        return mediaURL(att)
     }
 
     private var senderName: String {
@@ -307,7 +246,7 @@ struct MessageBubbleView: View {
         if let att = message.attachments.first(where: { $0.kind == "video" }), att.status == "present", let url = mediaURL(att) {
             VStack(alignment: .leading, spacing: 4) {
                 Button {
-                    showVideoPlayer = true
+                    model.showVideoPreview(url: url)
                 } label: {
                     ZStack {
                         if let thumb = message.attachments.first(where: { $0.role == "thumb" && $0.status == "present" && $0.storedRelPath != nil }), let thumbURL = mediaURL(thumb), let image = NSImage(contentsOf: thumbURL) {

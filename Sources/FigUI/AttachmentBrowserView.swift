@@ -54,11 +54,6 @@ struct AttachmentBrowserView: View {
     @State private var hasMore = false
     @State private var isLoading = false
     @State private var errorText = ""
-    @State private var previewImage: NSImage?
-    @State private var previewTitle = ""
-    @State private var previewEntries: [(url: URL, title: String)] = []
-    @State private var previewIndex = 0
-    @State private var showImagePreview = false
 
     private let pageSize = 60
     private let kinds: [(String, String)] = [
@@ -137,32 +132,6 @@ struct AttachmentBrowserView: View {
             UserDefaults.standard.set(newValue, forKey: SettingsKey.attachmentShowThumbnails)
         }
         .onDisappear { audioPlayer.stop() }
-        .sheet(isPresented: $showImagePreview) {
-            VStack(spacing: 12) {
-                HStack {
-                    Text(previewTitle).font(.headline).lineLimit(1)
-                    if previewEntries.count > 1 {
-                        Text("\(previewIndex + 1) / \(previewEntries.count)").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if previewEntries.count > 1 {
-                        Button("上一张") { stepPreview(-1) }
-                            .disabled(previewIndex <= 0)
-                        Button("下一张") { stepPreview(1) }
-                            .disabled(previewIndex >= previewEntries.count - 1)
-                    }
-                    Button("关闭") { showImagePreview = false }
-                }
-                if let image = previewImage {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 760, maxHeight: 560)
-                }
-            }
-            .padding(20)
-            .frame(minWidth: 420, minHeight: 320)
-        }
     }
 
     @ViewBuilder
@@ -254,34 +223,18 @@ struct AttachmentBrowserView: View {
     }
 
     private func showPreview(url: URL, title: String) {
-        var entries: [(url: URL, title: String)] = []
+        var entries: [PreviewImageEntry] = []
         for item in items {
             let att = item.attachment
             guard (att.kind == "image" || att.kind == "sticker"),
                   (att.status == "present" || att.status == "thumb"),
                   let rel = att.storedRelPath,
                   let u = model.store?.media.url(for: rel) else { continue }
-            entries.append((u, self.title(for: att)))
+            entries.append(PreviewImageEntry(url: u, title: self.title(for: att)))
         }
-        if entries.isEmpty { entries = [(url, title)] }
-        previewEntries = entries
-        previewIndex = entries.firstIndex(where: { $0.url.path == url.path }) ?? 0
-        loadPreview(at: previewIndex)
-        showImagePreview = true
-    }
-
-    private func stepPreview(_ delta: Int) {
-        let next = previewIndex + delta
-        guard next >= 0, next < previewEntries.count else { return }
-        previewIndex = next
-        loadPreview(at: next)
-    }
-
-    private func loadPreview(at index: Int) {
-        guard index >= 0, index < previewEntries.count else { return }
-        let entry = previewEntries[index]
-        previewTitle = entry.title
-        previewImage = NSImage(contentsOf: entry.url)
+        if entries.isEmpty { entries = [PreviewImageEntry(url: url, title: title)] }
+        let start = entries.firstIndex(where: { $0.url.path == url.path }) ?? 0
+        PreviewWindowManager.shared.showImageGallery(entries: entries, startIndex: start)
     }
 
     private func reload() {
