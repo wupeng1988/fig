@@ -256,3 +256,33 @@ func realEvaVideoBeforeHandMessageResolves() throws {
     let thumb = resolved.first(where: { $0.role == "thumb" && $0.kind == "image" })
     #expect(thumb?.status == "present")
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["FIG_REAL_MEDIA_TEST"] == "1"))
+func realAdamLastVideoResolvesViaThumbnailFallback() throws {
+    let accounts = WeChatAccountLocator.locateAccounts().filter {
+        FileManager.default.fileExists(atPath: $0.sourceDBRoot.appendingPathComponent("message/message_0.db").path)
+    }
+    guard let account = accounts.first else { return }
+    let reader = SourceReader(dbRoot: account.sourceDBRoot)
+    guard reader.hasMessageTable(for: "wxid_t2rth9ep20gj51") else { return }
+    let rows = try reader.readMessages(for: "wxid_t2rth9ep20gj51")
+    let videoBase: Int64 = 43
+    let found = rows.first { row in
+        let base = row.rawType & 0xFFFF_FFFF
+        return row.localID == 394 && base == videoBase
+    }
+    let row = try #require(found)
+    let decoder = MessageDecoder(selfUsername: WeChatAccountLocator.selfUsername(accountID: account.accountID))
+    let decoded = decoder.decode(row)
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("fig-adam-video-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let store = try ArchiveStore(accountID: account.accountID, accountDirectory: tmp)
+    defer { store.db.close() }
+    let resolver = MediaResolver(account: account, sourceRoot: account.sourceDBRoot, mediaStore: store.media, wxCli: WxCliTool())
+    let resolved = resolver.resolve(attachments: decoded.attachments, message: row)
+    let video = try #require(resolved.first(where: { $0.kind == "video" }))
+    #expect(video.status == "present")
+    #expect(video.storedRelPath != nil)
+    let thumb = resolved.first(where: { $0.role == "thumb" && $0.kind == "image" })
+    #expect(thumb?.status == "present")
+}

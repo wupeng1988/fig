@@ -398,7 +398,21 @@ public final class MediaResolver {
     private func resolveVideo(_ attachment: inout Attachment, message: SourceMessageRow, media: MediaStore, extras: inout [Attachment]) throws {
         let md5 = extraString(attachment.extraJSON, key: "md5") ?? ""
         let expectedLengths = expectedVideoLengths(attachment)
-        let source = findVideoFile(md5: md5, expectedLengths: expectedLengths, createTime: message.createTime)
+        let expectedThumbLength = expectedVideoThumbLength(attachment)
+        var source = findVideoFile(md5: md5, expectedLengths: expectedLengths, createTime: message.createTime)
+        var matchedThumb: URL?
+        if source == nil, let thumbLength = expectedThumbLength {
+            // 回退：通过视频缩略图 *-thumb.jpg 的精确大小（cdnthumblength）反查同名前缀的视频文件
+            if let thumb = findVideoThumbBySize(expectedThumbLength: thumbLength, createTime: message.createTime) {
+                let stem = thumb.lastPathComponent
+                    .replacingOccurrences(of: "_thumb.jpg", with: "")
+                    .replacingOccurrences(of: ".jpg", with: "")
+                if let video = findInFileIndex(fileName: "\(stem).mp4") ?? findInFileIndex(fileName: "\(stem)_raw.mp4") {
+                    source = video
+                    matchedThumb = thumb
+                }
+            }
+        }
         guard let source else {
             attachment.status = "missing"
             return
@@ -410,7 +424,7 @@ public final class MediaResolver {
         attachment.size = stored.size
         attachment.mime = Self.sniffVideoMime(url: source) ?? "video/mp4"
         attachment.status = "present"
-        if let thumb = findVideoThumbFile(videoURL: source, md5: md5, expectedThumbLength: expectedVideoThumbLength(attachment), createTime: message.createTime) {
+        if let thumb = matchedThumb ?? findVideoThumbFile(videoURL: source, md5: md5, expectedThumbLength: expectedThumbLength, createTime: message.createTime) {
             let thumbStored = try media.storeFile(at: thumb)
             var thumbAttachment = Attachment(
                 role: "thumb", kind: "image", sha256: thumbStored.sha256,
@@ -476,6 +490,21 @@ public final class MediaResolver {
             }
         }
         return nil
+    }
+
+    private func findVideoThumbBySize(expectedThumbLength: Int64, createTime: Int64) -> URL? {
+        guard expectedThumbLength > 0 else { return nil }
+        _ = fileIndex()
+        var thumbs: [URL] = []
+        for url in allIndexedFiles {
+            let lower = url.lastPathComponent.lowercased()
+            guard lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") else { continue }
+            if url.path.contains("/video/") || lower.hasSuffix("_thumb.jpg") { thumbs.append(url) }
+        }
+        let exact = thumbs.filter { fileSize($0) == expectedThumbLength }
+        if !exact.isEmpty { return pickBestByTime(exact, createTime: createTime) }
+        let approx = thumbs.filter { abs(fileSize($0) - expectedThumbLength) <= 64 }
+        return pickBestByTime(approx, createTime: createTime)
     }
 
     private func findVideoThumbFile(videoURL: URL, md5: String, expectedThumbLength: Int64?, createTime: Int64) -> URL? {

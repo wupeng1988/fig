@@ -387,7 +387,16 @@ public final class SyncEngine {
             if item.attachment.status == "thumb" { return true }
             return !backoffIDs.contains(id)
         }
-        let pending = filteredMissing + invalidPresent
+        // 已 present 但文件仍不完整的视频（例如微信只下载了部分分片）也进入重试；完整后会更新
+        let presentVideos = try store.presentAttachments(kind: "video")
+        var incompleteVideos: [PendingAttachmentRow] = []
+        for item in presentVideos {
+            let expected = Self.expectedVideoLength(from: item.attachment)
+            if let expected, expected > 0, item.attachment.size < expected {
+                incompleteVideos.append(item)
+            }
+        }
+        let pending = filteredMissing + invalidPresent + incompleteVideos
         guard !pending.isEmpty else { return (0, 0) }
         log("发现 \(missing.count) 个缺失/失败附件、\(invalidPresent.count) 个损坏图片，正在重试解析…")
         progress(SyncProgress(phase: "retry", message: "正在重试缺失/损坏附件（\(pending.count) 个）…"))
@@ -407,7 +416,8 @@ public final class SyncEngine {
             let resolvedList = mediaResolver.resolve(attachments: [item.attachment], message: stub)
             guard var first = resolvedList.first else { continue }
             retried += 1
-            if first.status == "present" || (first.status == "thumb" && item.attachment.status != "thumb") { recovered += 1 }
+            if first.status == "present" && item.attachment.status != "present" { recovered += 1 }
+            if first.status == "thumb" && item.attachment.status != "thumb" && item.attachment.status != "present" { recovered += 1 }
             // 对于损坏的 present 附件，如果本次无法解析成功，则回退为 missing 以便 UI 显示占位
             if first.status != "present" && item.attachment.status == "present" {
                 first.status = "missing"
@@ -425,6 +435,20 @@ public final class SyncEngine {
         }
         log("附件重试完成：恢复 \(recovered) / 重试 \(retried)")
         return (retried, recovered)
+    }
+
+    static func expectedVideoLength(from attachment: Attachment) -> Int64? {
+        guard let data = attachment.extraJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return attachment.size > 0 ? attachment.size : nil }
+        let attrs = (obj["attrs"] as? [String: Any]) ?? [:]
+        func positive(_ v: Any?) -> Int64? {
+            if let s = v as? String, let n = Int64(s), n > 0 { return n }
+            if let n = v as? NSNumber, n.int64Value > 0 { return n.int64Value }
+            return nil
+        }
+        if let v = positive(attrs["length"]) ?? positive(obj["length"]) { return v }
+        if let v = positive(attrs["rawlength"]) ?? positive(obj["rawlength"]) { return v }
+        return attachment.size > 0 ? attachment.size : nil
     }
 
     static func isValidImageFile(_ url: URL) -> Bool {

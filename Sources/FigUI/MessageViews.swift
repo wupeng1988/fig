@@ -269,6 +269,9 @@ struct MessageBubbleView: View {
                 }
                 HStack(spacing: 10) {
                     if let ms = att.durationMs, ms > 0 { Text("时长约 \(max(1, ms))s").font(.caption2).foregroundStyle(.secondary) }
+                    if let attrs = payload["attrs"] as? [String: Any], let lenStr = attrs["length"] as? String, let expected = Int64(lenStr), expected > 0, att.size < expected {
+                        Text("文件可能未完整下载（\(FigFormat.bytes(att.size)) / \(FigFormat.bytes(expected))）").font(.caption2).foregroundStyle(.orange)
+                    }
                     Button("用默认播放器打开") { model.openFile(url) }
                         .buttonStyle(.link)
                         .font(.caption)

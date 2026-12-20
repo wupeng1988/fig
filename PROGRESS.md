@@ -22,3 +22,4 @@
 - 2026-12-20（迭代 13）：修复视频消息缺失：MediaResolver 支持按视频 XML length 匹配 msg/video 下的 .mp4 文件（文件名与消息 md5 不一致时），并关联同名 .jpg 缩略图；ParserVersion 升至 3 使旧消息自动重解析；新增视频 fallback 单测与 EVA 视频真实数据测试。
 - 2026-12-20（迭代 14）：附件解析全面放宽：图片按 length/tplength/hdlength 多目标+±128B 容差匹配、支持 _h.dat 与纯图片 .dat；视频按 length/rawlength 多目标、跨 msg 目录 mp4 候选、±128B 容差及按 cdnthumblength 回退缩略图；语音支持任意 media_*.db 并按 local_id/create_time 查 VoiceInfo 回退 svr_id；文件匹配支持重名后缀/前缀/大小兜底（同扩展名）；ZIP64 校验；修复开启密码保护后明文旧库未要求加密码的问题；清理解析重试孤儿记录；新增语音回退测试（62 项测试通过）。
 - 2026-12-20（迭代 15）：HTML 详细聊天页面增加居中聊天窗口容器与左右边框/阴影（模拟微信聊天历史窗口），顶部栏/页脚/消息区域适配窗口宽度；补充导出测试。62 项测试通过。
+- 2026-12-20（迭代 16）：Adam 最后视频修复：MediaResolver 支持按缩略图文件大小（cdnthumblength）反查同前缀视频（partial/文件大小与 length 不符时），并关联该缩略图；present 但大小小于 XML length 的视频每次同步会继续检查待完整后更新；聊天界面提示视频可能未完整下载；ParserVersion=4；新增部分下载视频单测与 Adam 最后视频真实测试（63 项常规测试通过）。

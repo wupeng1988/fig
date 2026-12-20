@@ -1016,3 +1016,35 @@ private func makeFakeWxCli(in dir: URL) throws -> WxCliTool {
     #expect(att.sourceRelPath == "voice:123456")
     #expect(try Data(contentsOf: store.media.url(for: try #require(att.storedRelPath))) == Data("ID3FAKEAUDIO".utf8))
 }
+
+@Test func syncResolvesPartialVideoViaThumbnailSizeFallback() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let videoDir = fixture.accountDir.appendingPathComponent("msg/video/2026-12", isDirectory: true)
+    try FileManager.default.createDirectory(at: videoDir, withIntermediateDirectories: true)
+    // 部分下载的视频（大小远小于 XML length=200），文件名与消息 md5 不一致
+    let partialVideo = Data(repeating: 0x50, count: 100)
+    try partialVideo.write(to: videoDir.appendingPathComponent("1301ab5ecbbf81d8c44eae251d944af2.mp4"))
+    let thumb = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5, 6, 7]) // 11 字节
+    try thumb.write(to: videoDir.appendingPathComponent("1301ab5ecbbf81d8c44eae251d944af2_thumb.jpg"))
+    let xml = "<videomsg length=\"200\" playlength=\"16\" cdnthumblength=\"11\" md5=\"645107f7cff90bf83610b97f257e96dc\"/>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 43, sortSeq: 1000, content: xml)
+
+    let report = try fixture.sync()
+    #expect(report.attachmentsStored == 2)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let atts = try store.attachments(messageID: msgID)
+    let video = try #require(atts.first(where: { $0.kind == "video" }))
+    #expect(video.status == "present")
+    #expect(video.size == 100)
+    #expect(try Data(contentsOf: store.media.url(for: try #require(video.storedRelPath))) == partialVideo)
+    let thumbAtt = try #require(atts.first(where: { $0.role == "thumb" && $0.kind == "image" }))
+    #expect(thumbAtt.status == "present")
+    #expect(try Data(contentsOf: store.media.url(for: try #require(thumbAtt.storedRelPath))) == thumb)
+}
