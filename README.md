@@ -2,9 +2,9 @@
 
 fig 从 Mac 微信本地数据库增量同步聊天记录到自有归档（SQLite/SQLCipher + 内容寻址媒体库），支持浏览、搜索、HTML/TXT/JSON 导出，以及把数据目录打包加密 zip 上传到阿里云盘。
 
-需求与架构见上级目录：
-- `../fig-requirements.md`
-- `../fig-architecture.md`
+需求与架构见 `docs/`：
+- `docs/fig-requirements.md`
+- `docs/fig-architecture.md`
 
 ## 目录结构
 
@@ -76,3 +76,8 @@ open fig.app
 - 搜索支持消息类型筛选与目标高亮；导出显示进度
 - 附件弹窗支持搜索、上一张/下一张预览、缩略图开关记忆
 - 启动/打开设置时重试阿里云盘删除队列；备份上传前校验 ZIP 结构
+
+## License
+
+本项目采用 MIT License，详见 `LICENSE`。
+第三方组件与二进制许可说明见 `THIRD_PARTY_NOTICES.md`。
