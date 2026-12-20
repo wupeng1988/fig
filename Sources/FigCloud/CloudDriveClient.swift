@@ -87,6 +87,8 @@ public final class AliyunDriveClient: CloudDriveClient {
 
         let pythonCandidates: [String] = [
             env["FIG_ALIYUN_PYTHON"] ?? "",
+            NSHomeDirectory() + "/.fig-venv/bin/python",
+            NSHomeDirectory() + "/Library/Application Support/fig/venv/bin/python",
             NSHomeDirectory() + "/anaconda3/envs/podcast_sync/bin/python",
             NSHomeDirectory() + "/miniconda3/envs/podcast_sync/bin/python",
             "/opt/homebrew/bin/python3",
