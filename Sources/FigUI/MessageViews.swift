@@ -167,16 +167,16 @@ struct MessageBubbleView: View {
             case MessageCategory.card:
                 cardView
             case MessageCategory.call:
-                Text("📞 通话").foregroundStyle(.secondary)
+                Text("📞 通话").foregroundStyle(.secondary).textSelection(.enabled)
             case MessageCategory.revoke:
-                Text((payload["text"] as? String) ?? "撤回了一条消息").foregroundStyle(.secondary)
+                Text((payload["text"] as? String) ?? "撤回了一条消息").foregroundStyle(.secondary).textSelection(.enabled)
             case MessageCategory.system:
-                Text((payload["text"] as? String) ?? message.searchText).foregroundStyle(.secondary).font(.callout)
+                Text((payload["text"] as? String) ?? message.searchText).foregroundStyle(.secondary).font(.callout).textSelection(.enabled)
             default:
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("[未知消息类型 \(message.typeRaw)]").foregroundStyle(.secondary)
+                    Text("[未知消息类型 \(message.typeRaw)]").foregroundStyle(.secondary).textSelection(.enabled)
                     if let preview = payload["raw_preview"] as? String, !preview.isEmpty {
-                        Text(preview).font(.caption2).foregroundStyle(.tertiary).lineLimit(3)
+                        Text(preview).font(.caption2).foregroundStyle(.tertiary).lineLimit(3).textSelection(.enabled)
                     }
                 }
             }
@@ -184,6 +184,18 @@ struct MessageBubbleView: View {
         .padding(message.direction == "system" ? 2 : 8)
         .background(bubbleBackground)
         .clipShape(RoundedRectangle(cornerRadius: 10))
+        .contextMenu {
+            if !message.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button("复制文本") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(message.searchText, forType: .string)
+                }
+            }
+            if let att = message.attachments.first(where: { $0.kind == "voice" && $0.status == "present" }), let url = mediaURL(att) {
+                Button("在播放器窗口播放语音") { model.showAudioPreview(url: url) }
+                Button("用系统默认应用打开") { model.openFile(url) }
+            }
+        }
     }
 
     // MARK: - Media views
@@ -220,45 +232,48 @@ struct MessageBubbleView: View {
             let key = att.id ?? message.id
             let isPlaying = audioPlayer.playingAttachmentID == key
             VStack(alignment: .leading, spacing: 4) {
-                // 整个语音气泡都可点击播放，而不只是小图标
-                Button {
-                    audioPlayer.toggle(attachmentID: key, url: url)
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 28))
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                if let ms = att.durationMs, ms > 0 {
-                                    Text("\(max(1, ms / 1000))″").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Text("语音").font(.caption).foregroundStyle(.secondary)
-                                Text(isPlaying ? "播放中…" : "点击播放")
-                                    .font(.caption2)
-                                    .foregroundStyle(isPlaying ? Color.accentColor : Color.secondary)
+                // 整个语音气泡都可点击播放（用 onTapGesture 与图片交互一致，避免 Button 在消息列表中的命中问题）
+                HStack(spacing: 10) {
+                    Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 28))
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            if let ms = att.durationMs, ms > 0 {
+                                Text("\(max(1, ms / 1000))″").font(.caption).foregroundStyle(.secondary)
                             }
-                            if att.transcription.isEmpty {
-                                Text("（未转写）").font(.caption2).foregroundStyle(.tertiary)
-                            } else {
-                                Text(att.transcription).font(.callout).lineLimit(4)
-                            }
+                            Text("语音").font(.caption).foregroundStyle(.secondary)
+                            Text(isPlaying ? "播放中…" : "点击播放")
+                                .font(.caption2)
+                                .foregroundStyle(isPlaying ? Color.accentColor : Color.secondary)
+                        }
+                        if att.transcription.isEmpty {
+                            Text("（未转写）").font(.caption2).foregroundStyle(.tertiary)
+                        } else {
+                            Text(att.transcription).font(.callout).lineLimit(4).textSelection(.enabled)
                         }
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    audioPlayer.toggle(attachmentID: key, url: url)
+                }
                 .help("点击播放/暂停语音")
-                if audioPlayer.lastErrorAttachmentID == key, let err = audioPlayer.lastError {
-                    HStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    if audioPlayer.lastErrorAttachmentID == key, let err = audioPlayer.lastError {
                         Text(err).font(.caption2).foregroundStyle(.red)
-                        Button("用默认播放器打开") { model.openFile(url) }
-                            .buttonStyle(.link)
-                            .font(.caption2)
                     }
-                } else if att.transcription.isEmpty {
-                    Button("用默认播放器打开") { model.openFile(url) }
-                        .buttonStyle(.link)
+                    Text("用内置播放器打开")
                         .font(.caption2)
+                        .foregroundStyle(.blue)
+                        .contentShape(Rectangle())
+                        .onTapGesture { model.showAudioPreview(url: url) }
+                        .accessibilityAddTraits(.isButton)
+                    Text("用系统默认应用打开")
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                        .contentShape(Rectangle())
+                        .onTapGesture { model.openFile(url) }
+                        .accessibilityAddTraits(.isButton)
                 }
             }
         } else {
@@ -305,8 +320,8 @@ struct MessageBubbleView: View {
             HStack(spacing: 8) {
                 Image(systemName: "doc.fill").font(.title2).foregroundStyle(.blue)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(att.originalName.isEmpty ? title : att.originalName).lineLimit(2)
-                    Text(FigFormat.bytes(att.size)).font(.caption).foregroundStyle(.secondary)
+                    Text(att.originalName.isEmpty ? title : att.originalName).lineLimit(2).textSelection(.enabled)
+                    Text(FigFormat.bytes(att.size)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Button("打开") { model.openFile(url) }
                 Button("在 Finder 中显示") { model.openURLInFinder(url) }
@@ -315,16 +330,16 @@ struct MessageBubbleView: View {
         } else {
             HStack(spacing: 6) {
                 Image(systemName: "doc").foregroundStyle(.secondary)
-                Text("\(title)（文件不可用）").foregroundStyle(.secondary)
+                Text("\(title)（文件不可用）").foregroundStyle(.secondary).textSelection(.enabled)
             }
         }
     }
 
     @ViewBuilder private var linkView: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text((payload["title"] as? String) ?? "链接").font(.headline)
+            Text((payload["title"] as? String) ?? "链接").font(.headline).textSelection(.enabled)
             let des = (payload["des"] as? String) ?? ""
-            if !des.isEmpty { Text(des).font(.callout).foregroundStyle(.secondary) }
+            if !des.isEmpty { Text(des).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
             if let urlString = payload["url"] as? String, let url = URL(string: urlString),
                let scheme = url.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) {
                 Link(urlString, destination: url).font(.caption).lineLimit(2)

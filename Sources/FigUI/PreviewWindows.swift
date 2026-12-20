@@ -44,6 +44,21 @@ final class PreviewWindowManager {
         }
     }
 
+    func showAudio(url: URL, windowTitle: String = "语音播放") {
+        present(
+            key: "audio",
+            title: windowTitle,
+            initialSize: NSSize(width: 620, height: 360),
+            minSize: NSSize(width: 420, height: 240)
+        ) { window in
+            AnyView(AudioPlayerWindowView(
+                url: url,
+                onToggleZoom: { [weak window] in window?.zoom(nil) },
+                onClose: { [weak window] in window?.close() }
+            ))
+        }
+    }
+
     func showVideo(url: URL, windowTitle: String = "视频播放") {
         present(
             key: "video",
@@ -260,7 +275,38 @@ private struct ImageGalleryWindowView: View {
     }
 }
 
-// MARK: - 视频播放（独立可缩放窗口）
+// MARK: - 语音/视频播放（独立可缩放窗口）
+
+private struct AudioPlayerWindowView: View {
+    let url: URL
+    let onToggleZoom: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("语音播放").font(.headline)
+                Spacer()
+                Button {
+                    onToggleZoom()
+                } label: {
+                    Label("最大化/还原", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                .labelStyle(.titleAndIcon)
+                .help("最大化 / 还原窗口")
+                Button("关闭") { onClose() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            Divider()
+            InlineVideoPlayerView(url: url, autoplay: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
+        }
+        .frame(minWidth: 420, minHeight: 240)
+    }
+}
 
 private struct VideoPlayerWindowView: View {
     let url: URL

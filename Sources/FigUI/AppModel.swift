@@ -181,11 +181,29 @@ public final class AppModel: ObservableObject {
         if let config, !config.bool(for: SettingsKey.onboardingCompleted, default: false) {
             showOnboarding = true
         }
+        clearInitialSearchFocus(after: 0.15)
+    }
+
+    /// 避免窗口显示后输入焦点自动落在顶部搜索框。
+    public func clearInitialSearchFocus(after delay: TimeInterval = 0) {
+        let clear = {
+            guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }) else { return }
+            window.initialFirstResponder = nil
+            if let textView = window.firstResponder as? NSTextView, textView.isFieldEditor {
+                window.makeFirstResponder(nil)
+            }
+        }
+        if delay <= 0 {
+            DispatchQueue.main.async(execute: clear)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: clear)
+        }
     }
 
     public func completeOnboarding() {
         try? config?.setBool(true, for: SettingsKey.onboardingCompleted)
         showOnboarding = false
+        clearInitialSearchFocus(after: 0.25)
     }
 
     public func updateStorageInfo() {
@@ -1372,6 +1390,10 @@ public final class AppModel: ObservableObject {
 
     public func showVideoPreview(url: URL) {
         PreviewWindowManager.shared.showVideo(url: url)
+    }
+
+    public func showAudioPreview(url: URL) {
+        PreviewWindowManager.shared.showAudio(url: url)
     }
 
     public func openFile(_ url: URL) {

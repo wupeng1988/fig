@@ -20,6 +20,7 @@ public struct FigRootView: View {
         }
         .environmentObject(model)
         .frame(minWidth: 1000, minHeight: 640)
+        .background(WindowFocusResetter())
         .task { await model.bootstrap() }
         .sheet(isPresented: $showSettings) {
             SettingsView().environmentObject(model)
