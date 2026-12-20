@@ -108,6 +108,9 @@ private func insertMessage(
     #expect(appJS.contains("msg-image"))
     let css = try String(contentsOf: outDir.appendingPathComponent("assets/style.css"), encoding: .utf8)
     #expect(css.contains(".lightbox"))
+    #expect(css.contains(".chat-window"))
+    #expect(css.contains("border-left"))
+    #expect(css.contains("border-right"))
     #expect(css.contains(".avatar"))
     // 所有消息 id 恰好出现一次
     for i in 1...5 {
@@ -268,6 +271,7 @@ enum JSONSerializationHelper {
     #expect(page1.contains("class=\"date-divider\""))
     #expect(page1.contains("id=\"msg-search\""))
     #expect(page1.contains("id=\"back-to-top\""))
+    #expect(page1.contains("class=\"chat-window\""))
     #expect(page1.contains("copy-btn"))
     #expect(page2.contains("class=\"date-divider\""))
     let index = try String(contentsOf: outDir.appendingPathComponent("index.html"), encoding: .utf8)

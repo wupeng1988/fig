@@ -548,6 +548,7 @@ public final class HTMLExporter {
         <link rel="stylesheet" href="\(rootPrefix)assets/style.css">
         </head>
         <body class="chat-page">
+        <div class="chat-window">
         <header class="topbar">
           <div class="topbar-inner">
             <a class="index-link" href="\(rootPrefix)index.html">← 返回索引</a>
@@ -569,6 +570,7 @@ public final class HTMLExporter {
           <span class="sub">本页 \(messages.count) 条消息 · \(escape(rangeText))</span>
           <nav class="pager">\(prevLink)<a class="pager-btn" href="\(rootPrefix)index.html">索引</a>\(nextLink)</nav>
         </footer>
+        </div>
         <button id="back-to-top" class="back-to-top" type="button" title="回到顶部" aria-label="回到顶部">↑</button>
         <script src="\(rootPrefix)assets/app.js"></script>
         </body>
@@ -750,6 +752,8 @@ public final class HTMLExporter {
       --out: #95ec69;
       --out-text: #15230f;
       --shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+      --chat-bg: #f5f5f5;
+      --chat-border: #d5d9de;
     }
     @media (prefers-color-scheme: dark) {
       :root {
@@ -764,6 +768,8 @@ public final class HTMLExporter {
         --out: #2a6b47;
         --out-text: #eafff1;
         --shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+        --chat-bg: #16191d;
+        --chat-border: #343b44;
       }
     }
     * { box-sizing: border-box; }
@@ -782,6 +788,26 @@ public final class HTMLExporter {
     .sub, .muted { color: var(--muted); font-size: 12px; }
     .hidden { display: none !important; }
 
+    /* chat window frame (模拟微信聊天历史窗口的左右边框) */
+    .chat-page {
+      background: color-mix(in srgb, var(--bg) 82%, #000 18%);
+    }
+    .chat-window {
+      position: relative;
+      max-width: 1040px;
+      min-height: 100vh;
+      margin: 0 auto;
+      background: var(--chat-bg);
+      border-left: 1px solid var(--chat-border);
+      border-right: 1px solid var(--chat-border);
+      box-shadow: 0 0 24px rgba(0, 0, 0, 0.10), inset 1px 0 0 rgba(255, 255, 255, 0.35);
+    }
+    @media (prefers-color-scheme: dark) {
+      .chat-window {
+        box-shadow: 0 0 24px rgba(0, 0, 0, 0.45), inset 1px 0 0 rgba(255, 255, 255, 0.04);
+      }
+    }
+
     /* top bar */
     .topbar {
       position: sticky;
@@ -793,7 +819,7 @@ public final class HTMLExporter {
       border-bottom: 1px solid var(--border);
     }
     .topbar-inner {
-      max-width: 980px;
+      max-width: 100%;
       margin: 0 auto;
       padding: 10px 16px;
       display: flex;
@@ -847,7 +873,7 @@ public final class HTMLExporter {
     .pager-btn.disabled { opacity: 0.4; pointer-events: none; }
     .pager-page { color: var(--muted); padding: 0 4px; font-variant-numeric: tabular-nums; }
     .search-info {
-      max-width: 980px;
+      max-width: 100%;
       margin: 8px auto 0;
       padding: 4px 16px;
       font-size: 12px;
@@ -857,7 +883,7 @@ public final class HTMLExporter {
 
     /* message list */
     .messages {
-      max-width: 980px;
+      max-width: 100%;
       margin: 0 auto;
       padding: 16px 16px 40px;
       display: flex;
@@ -982,7 +1008,7 @@ public final class HTMLExporter {
 
     /* footer & floating */
     .chat-footer {
-      max-width: 980px;
+      max-width: 100%;
       margin: 0 auto;
       padding: 12px 16px 30px;
       display: flex;
@@ -1114,6 +1140,7 @@ public final class HTMLExporter {
     .page-meta { color: var(--muted); font-size: 12px; text-align: right; }
 
     @media (max-width: 680px) {
+      .chat-window { max-width: 100%; border-left-width: 1px; border-right-width: 1px; }
       .topbar-inner { padding: 8px 10px; gap: 8px; }
       .title-block h1 { font-size: 15px; }
       .search-input { width: 160px; }
@@ -1125,6 +1152,7 @@ public final class HTMLExporter {
     @media print {
       .topbar, .chat-footer, .back-to-top, .search-input, .copy-btn, .pager, .lightbox { display: none !important; }
       body { background: #fff; }
+      .chat-window { border: none; box-shadow: none; background: #fff; }
       .msg { break-inside: avoid; }
     }
     """#
