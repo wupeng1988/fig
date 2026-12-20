@@ -27,6 +27,8 @@ struct AvatarView: View {
             }
         }
         .frame(width: size, height: size)
+        .clipped()
+        .contentShape(Circle())
         .clipShape(Circle())
     }
 }
@@ -289,12 +291,23 @@ struct MessageBubbleView: View {
                 } label: {
                     ZStack {
                         if let thumb = message.attachments.first(where: { $0.role == "thumb" && $0.status == "present" && $0.storedRelPath != nil }), let thumbURL = mediaURL(thumb), let image = NSImage(contentsOf: thumbURL) {
-                            Image(nsImage: image).resizable().scaledToFill().frame(width: 300, height: 180).clipped()
+                            Color.clear
+                                .frame(width: 300, height: 180)
+                                .overlay(
+                                    Image(nsImage: image)
+                                        .resizable()
+                                        .scaledToFill()
+                                )
+                                .clipped()
+                                .contentShape(Rectangle())
                         } else {
                             RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.15)).frame(width: 300, height: 180)
                         }
                         Image(systemName: "play.circle.fill").font(.system(size: 46)).foregroundStyle(.white.opacity(0.9))
                     }
+                    .frame(width: 300, height: 180)
+                    .clipped()
+                    .contentShape(Rectangle())
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)

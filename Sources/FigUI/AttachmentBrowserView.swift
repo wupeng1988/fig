@@ -24,6 +24,8 @@ private struct AttachmentThumbnailView: View {
             }
         }
         .frame(width: 52, height: 52)
+        .clipped()
+        .contentShape(RoundedRectangle(cornerRadius: 6))
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
         .task(id: url.path) {
