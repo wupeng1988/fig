@@ -84,7 +84,7 @@ struct MessageBubbleView: View {
     @EnvironmentObject private var model: AppModel
     let message: StoredMessage
     let conversation: Conversation
-    @StateObject private var audioPlayer = AudioPlayerModel()
+    @ObservedObject private var audioPlayer = AudioPlayerModel.shared
     @State private var showRaw = false
 
     private var payload: [String: Any] { FigFormat.payload(message.payloadJSON) }
@@ -217,24 +217,48 @@ struct MessageBubbleView: View {
 
     @ViewBuilder private var voiceView: some View {
         if let att = message.attachments.first(where: { $0.kind == "voice" }), att.status == "present", let url = mediaURL(att) {
+            let key = att.id ?? message.id
+            let isPlaying = audioPlayer.playingAttachmentID == key
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Button {
-                        audioPlayer.toggle(attachmentID: att.id ?? message.id, url: url)
-                    } label: {
-                        Image(systemName: audioPlayer.playingAttachmentID == (att.id ?? message.id) ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.title2)
+                // 整个语音气泡都可点击播放，而不只是小图标
+                Button {
+                    audioPlayer.toggle(attachmentID: key, url: url)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 28))
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                if let ms = att.durationMs, ms > 0 {
+                                    Text("\(max(1, ms / 1000))″").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Text("语音").font(.caption).foregroundStyle(.secondary)
+                                Text(isPlaying ? "播放中…" : "点击播放")
+                                    .font(.caption2)
+                                    .foregroundStyle(isPlaying ? Color.accentColor : Color.secondary)
+                            }
+                            if att.transcription.isEmpty {
+                                Text("（未转写）").font(.caption2).foregroundStyle(.tertiary)
+                            } else {
+                                Text(att.transcription).font(.callout).lineLimit(4)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    if let ms = att.durationMs, ms > 0 {
-                        Text("\(max(1, ms / 1000))″").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Text("语音").font(.caption).foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
                 }
-                if !att.transcription.isEmpty {
-                    Text(att.transcription).textSelection(.enabled).font(.callout)
-                } else {
-                    Text("（未转写）").font(.caption2).foregroundStyle(.tertiary)
+                .buttonStyle(.plain)
+                .help("点击播放/暂停语音")
+                if audioPlayer.lastErrorAttachmentID == key, let err = audioPlayer.lastError {
+                    HStack(spacing: 8) {
+                        Text(err).font(.caption2).foregroundStyle(.red)
+                        Button("用默认播放器打开") { model.openFile(url) }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                    }
+                } else if att.transcription.isEmpty {
+                    Button("用默认播放器打开") { model.openFile(url) }
+                        .buttonStyle(.link)
+                        .font(.caption2)
                 }
             }
         } else {

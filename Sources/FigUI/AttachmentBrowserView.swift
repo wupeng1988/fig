@@ -44,7 +44,7 @@ private struct AttachmentThumbnailView: View {
 struct AttachmentBrowserView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var audioPlayer = AudioPlayerModel()
+    @ObservedObject private var audioPlayer = AudioPlayerModel.shared
     @State private var scopeCurrent = false
     @State private var kindFilter = "all"
     @State private var showThumbnails = false
