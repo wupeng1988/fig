@@ -464,7 +464,30 @@ public final class ArchiveStore {
             """,
             [.integer(conversationID)]
         )
-        return try rows.map { try decodeMessage($0, loadAttachments: true) }
+        // 一次性批量加载整段会话的附件，避免逐条消息查询（N+1）。
+        let attachmentRows = try db.query(
+            """
+            SELECT a.id, a.message_id, a.role, a.kind, a.sha256, a.stored_rel_path, a.size, a.mime,
+                   a.original_name, a.source_rel_path, a.width, a.height, a.duration_ms, a.status,
+                   a.transcription, a.ocr_text, a.extra_json, a.created_at, a.updated_at
+            FROM attachment a
+            JOIN message m ON m.id = a.message_id
+            WHERE m.conversation_id = ?
+            ORDER BY a.id ASC
+            """,
+            [.integer(conversationID)]
+        )
+        var attachmentsByMessage: [Int64: [Attachment]] = [:]
+        attachmentsByMessage.reserveCapacity(rows.count)
+        for row in attachmentRows {
+            let attachment = Self.decodeAttachment(row)
+            if let messageID = attachment.messageId {
+                attachmentsByMessage[messageID, default: []].append(attachment)
+            }
+        }
+        return rows.map { row in
+            decodeMessage(row, attachments: attachmentsByMessage[row.int64(0)] ?? [])
+        }
     }
 
     public func message(id: Int64) throws -> StoredMessage? {
@@ -490,8 +513,12 @@ public final class ArchiveStore {
 
     private func decodeMessage(_ row: SQLiteRow, loadAttachments: Bool) throws -> StoredMessage {
         let id = row.int64(0)
-        return StoredMessage(
-            id: id,
+        return decodeMessage(row, attachments: loadAttachments ? try attachments(messageID: id) : [])
+    }
+
+    private func decodeMessage(_ row: SQLiteRow, attachments: [Attachment]) -> StoredMessage {
+        StoredMessage(
+            id: row.int64(0),
             conversationId: row.int64(1),
             sourceMessageId: row.int64(2),
             serverId: row.stringValue(3),
@@ -509,7 +536,7 @@ public final class ArchiveStore {
             status: row.stringValue(15),
             parserVersion: Int(row.int64(16)),
             sourcePresent: row.int64(17) != 0,
-            attachments: loadAttachments ? try attachments(messageID: id) : []
+            attachments: attachments
         )
     }
 

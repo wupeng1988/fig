@@ -816,7 +816,23 @@ public final class AppModel: ObservableObject {
 
     // MARK: - Export
 
-    public func exportSelected(format: ExportFormat, messagesPerPage: Int, outputDirectory: URL, includeMedia: Bool) {
+    public func exportSelected(
+        format: ExportFormat,
+        messagesPerPage: Int,
+        outputDirectory: URL,
+        includeMedia: Bool,
+        embedImages: Bool = false,
+        includeImages: Bool = true,
+        includeVoice: Bool = true,
+        includeVideos: Bool = true,
+        includeFiles: Bool = true,
+        inlineAssets: Bool = false,
+        pageBreakMode: HTMLPageBreakMode = .messageCount,
+        exportTitle: String? = nil,
+        startTimestamp: Int64? = nil,
+        endTimestamp: Int64? = nil,
+        revealInFinder: Bool = false
+    ) {
         guard !isBusy else { return }
         guard let config, !selectedAccountID.isEmpty else { return }
         var ids = selectedConversationIDs
@@ -845,14 +861,28 @@ public final class AppModel: ObservableObject {
                     let result = try HTMLExporter(store: archive).export(
                         conversations: convs,
                         to: outputDirectory,
-                        options: HTMLExportOptions(messagesPerPage: messagesPerPage, embedImages: includeMedia, includeMedia: includeMedia),
+                        options: HTMLExportOptions(
+                            messagesPerPage: messagesPerPage,
+                            embedImages: embedImages,
+                            includeMedia: includeMedia,
+                            includeImages: includeImages,
+                            includeVoice: includeVoice,
+                            includeVideos: includeVideos,
+                            includeFiles: includeFiles,
+                            inlineAssets: inlineAssets,
+                            pageBreakMode: pageBreakMode,
+                            startTimestamp: startTimestamp,
+                            endTimestamp: endTimestamp,
+                            exportTitle: exportTitle
+                        ),
                         progress: { processed, total, label in
                             Task { @MainActor [weak self] in
                                 self?.busyMessage = "正在导出：\(processed)/\(max(total, 1)) · \(label)"
                             }
                         }
                     )
-                    summary = "已导出 \(convs.count) 个会话，共 \(result.totalMessages) 条消息，\(result.pages.count) 个 HTML 页面。\n索引文件：\(outputDirectory.appendingPathComponent("index.html").path)"
+                    let sizeText = ByteCountFormatter.string(fromByteCount: Int64(result.totalBytes), countStyle: .file)
+                    summary = "已导出 \(convs.count) 个会话，共 \(result.totalMessages) 条消息，\(result.pages.count) 个 HTML 页面（\(sizeText)）。\n索引文件：\(outputDirectory.appendingPathComponent("index.html").path)"
                     if !result.warnings.isEmpty { summary += "\n提示：\(result.warnings.prefix(3).joined(separator: "；"))" }
                 case .txt:
                     let exporter = PlainTextExporter(store: archive)
@@ -870,6 +900,11 @@ public final class AppModel: ObservableObject {
                     self?.appendLog("导出完成：\(finalSummary)")
                     self?.alertMessage = "导出完成\n\n\(finalSummary)"
                     self?.showAlert = true
+                }
+                if revealInFinder {
+                    await MainActor.run {
+                        NSWorkspace.shared.open(outputDirectory)
+                    }
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -1394,10 +1429,44 @@ public final class AppModel: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    public func showImagePreview(url: URL, title: String = "图片预览") {
+    public func showImagePreview(
+        url: URL,
+        title: String = "图片预览",
+        conversationID: Int64? = nil,
+        attachmentKind: String = "image"
+    ) {
+        var entries: [PreviewImageEntry] = []
+        var startIndex = 0
+        if let store, let conversationID {
+            let rows = (try? store.attachments(
+                conversationID: conversationID,
+                kind: attachmentKind,
+                limit: 5000,
+                offset: 0
+            )) ?? []
+            // store.attachments 按时间倒序返回；图片浏览器按时间正序展示，上一张/下一张更符合阅读顺序
+            for item in rows.reversed() {
+                let att = item.attachment
+                guard att.status == "present" || att.status == "thumb",
+                      let rel = att.storedRelPath else { continue }
+                entries.append(PreviewImageEntry(url: store.media.url(for: rel), title: title))
+            }
+            let targetPath = url.standardizedFileURL.path
+            if let found = entries.firstIndex(where: { $0.url.standardizedFileURL.path == targetPath }) {
+                startIndex = found
+            } else {
+                entries.insert(PreviewImageEntry(url: url, title: title), at: 0)
+                startIndex = 0
+            }
+        }
+        if entries.isEmpty {
+            entries = [PreviewImageEntry(url: url, title: title)]
+            startIndex = 0
+        }
         PreviewWindowManager.shared.showImageGallery(
-            entries: [PreviewImageEntry(url: url, title: title)],
-            startIndex: 0
+            entries: entries,
+            startIndex: startIndex,
+            windowTitle: title
         )
     }
 

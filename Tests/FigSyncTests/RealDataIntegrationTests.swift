@@ -286,3 +286,35 @@ func realAdamLastVideoResolvesViaThumbnailFallback() throws {
     let thumb = resolved.first(where: { $0.role == "thumb" && $0.kind == "image" })
     #expect(thumb?.status == "present")
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["FIG_REAL_MEDIA_TEST"] == "1"))
+func realAdamHevcMidImageResolvesToFullInsteadOfThumb() throws {
+    let accounts = WeChatAccountLocator.locateAccounts().filter {
+        FileManager.default.fileExists(atPath: $0.sourceDBRoot.appendingPathComponent("message/message_0.db").path)
+    }
+    let targetMD5 = "5d923f7051f35cebd779fa323044ee1e"
+    for account in accounts {
+        let reader = SourceReader(dbRoot: account.sourceDBRoot)
+        guard reader.hasMessageTable(for: "wxid_t2rth9ep20gj51") else { continue }
+        let rows = try reader.readMessages(for: "wxid_t2rth9ep20gj51")
+        let decoder = MessageDecoder(selfUsername: WeChatAccountLocator.selfUsername(accountID: account.accountID))
+        guard let row = rows.first(where: { row in
+            let decoded = decoder.decode(row)
+            return decoded.attachments.contains { $0.kind == "image" && $0.extraJSON.contains(targetMD5) }
+        }) else { continue }
+        let decoded = decoder.decode(row)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("fig-adam-hevc-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = try ArchiveStore(accountID: account.accountID, accountDirectory: tmp)
+        defer { store.db.close() }
+        let resolver = MediaResolver(account: account, sourceRoot: account.sourceDBRoot, mediaStore: store.media, wxCli: WxCliTool())
+        let resolved = resolver.resolve(attachments: decoded.attachments, message: row)
+        let image = try #require(resolved.first(where: { $0.kind == "image" }))
+        #expect(image.status == "present")
+        let rel = try #require(image.storedRelPath)
+        let data = try Data(contentsOf: store.media.url(for: rel))
+        #expect(image.size > 11_362)
+        #expect(data.starts(with: [0x89, 0x50, 0x4E, 0x47]) || data.starts(with: [0xFF, 0xD8]))
+        return
+    }
+}

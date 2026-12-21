@@ -887,6 +887,36 @@ private func makeFakeWxCli(in dir: URL) throws -> WxCliTool {
     #expect(att2.storedRelPath != nil)
 }
 
+@Test func syncImageFallbackMatchesHevcMidSizeFullDat() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let md5 = "cccccccccccccccccccccccccccccccc"
+    // 微信 HEVC 中间质量图片：length（原图）远大于本地 .dat 实际明文大小 hevc_mid_size
+    let xml = "<msg><img md5=\"\(md5)\" length=\"500\" hevc_mid_size=\"60\" cdnthumblength=\"8\"/></msg>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 3, sortSeq: 1000, content: xml)
+    let fakeCli = try makeFakeWxCli(in: fixture.root)
+    let convHash = Insecure.MD5.hash(data: Data(friend.utf8)).map { String(format: "%02x", $0) }.joined()
+    let imgDir = fixture.accountDir.appendingPathComponent("msg/attach/\(convHash)/2026-12/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+    // 完整图 .dat 大小 = hevc_mid_size + 31；同名缩略图 _t.dat 也存在
+    try Data(repeating: 0x43, count: 60 + 31).write(to: imgDir.appendingPathComponent("randomname.dat"))
+    try Data(repeating: 0x44, count: 8 + 31).write(to: imgDir.appendingPathComponent("randomname_t.dat"))
+
+    let report = try fixture.sync(wxCli: fakeCli)
+    #expect(report.attachmentsStored == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(att.sourceRelPath.hasSuffix("randomname.dat"))
+    #expect(att.size > 0)
+}
+
 @Test func syncReparsesOutdatedParserMessages() throws {
     let fixture = try SyncFixture()
     defer { fixture.cleanup() }
@@ -1121,4 +1151,325 @@ private func makeFakeWxCli(in dir: URL) throws -> WxCliTool {
     let retry = SyncProgress(phase: "retry", message: "", itemIndex: 20, itemTotal: 40)
     #expect(retry.overallProgress == 0.5)
     #expect(SyncProgress(phase: "prepare", message: "").overallProgress == nil)
+}
+
+
+private func syncTestTimestamp(year: Int, month: Int, day: Int) -> Int64 {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "UTC")!
+    return Int64(cal.date(from: DateComponents(year: year, month: month, day: day, hour: 12))!.timeIntervalSince1970)
+}
+
+@Test func imageMatchingPrefersSiblingThumbAndRejectsAmbiguousSameSize() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let fakeCli = try makeFakeWxCli(in: fixture.root)
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 2000, sortTS: 2000)
+    let convHash = Insecure.MD5.hash(data: Data(friend.utf8)).map { String(format: "%02x", $0) }.joined()
+    let imgDir = fixture.accountDir.appendingPathComponent("msg/attach/\(convHash)/2026-12/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+
+    // 两个完整 .dat 大小完全相同；只有 zzz_right.dat 有匹配的缩略图兄弟文件（大小 = cdnthumblength + 31）
+    let md5 = "dddddddddddddddddddddddddddddddd"
+    let xml = "<msg><img md5=\"\(md5)\" length=\"500\" hevc_mid_size=\"60\" cdnthumblength=\"8\" cdnthumbwidth=\"10\" cdnthumbheight=\"20\"/></msg>"
+    let ts = syncTestTimestamp(year: 2026, month: 12, day: 15)
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 3, sortSeq: ts * 1000, createTime: ts, content: xml)
+    try Data(repeating: 0x41, count: 60 + 31).write(to: imgDir.appendingPathComponent("aaa_wrong.dat"))
+    try Data(repeating: 0x41, count: 8 + 31).write(to: imgDir.appendingPathComponent("aaa_wrong_t.dat"))
+    try Data(repeating: 0x42, count: 60 + 31).write(to: imgDir.appendingPathComponent("zzz_right.dat"))
+    try Data(repeating: 0x42, count: 8 + 31).write(to: imgDir.appendingPathComponent("zzz_right_t.dat"))
+    // 让 wrong 的缩略图大小不匹配，确保区分依据是兄弟缩略图
+    try Data(repeating: 0x41, count: 99).write(to: imgDir.appendingPathComponent("aaa_wrong_t.dat"))
+
+    var report = try fixture.sync(wxCli: fakeCli)
+    #expect(report.attachmentsStored == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    var att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(att.sourceRelPath.hasSuffix("zzz_right.dat"))
+    store.db.close()
+
+    // 无法区分的同大小候选：不应猜错，保持 missing
+    let fixture2 = try SyncFixture()
+    defer { fixture2.cleanup() }
+    let fakeCli2 = try makeFakeWxCli(in: fixture2.root)
+    try fixture2.addContact(username: friend, nick: "好友")
+    try fixture2.addSession(username: friend, lastTS: 3000, sortTS: 3000)
+    let convHash2 = Insecure.MD5.hash(data: Data(friend.utf8)).map { String(format: "%02x", $0) }.joined()
+    let imgDir2 = fixture2.accountDir.appendingPathComponent("msg/attach/\(convHash2)/2026-12/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir2, withIntermediateDirectories: true)
+    let md5b = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    let xmlb = "<msg><img md5=\"\(md5b)\" length=\"500\" hevc_mid_size=\"60\" cdnthumbwidth=\"10\" cdnthumbheight=\"20\"/></msg>"
+    try fixture2.insertMessage(username: friend, localID: 1, rawType: 3, sortSeq: ts * 1000, createTime: ts, content: xmlb)
+    try Data(repeating: 0x43, count: 60 + 31).write(to: imgDir2.appendingPathComponent("ambiguous_a.dat"))
+    try Data(repeating: 0x44, count: 60 + 31).write(to: imgDir2.appendingPathComponent("ambiguous_b.dat"))
+    _ = try fixture2.sync(wxCli: fakeCli2)
+    let store2 = try ArchiveStore(accountID: fixture2.accountID, accountDirectory: fixture2.archiveDir)
+    defer { store2.db.close() }
+    let convID2 = try #require(try store2.conversation(username: friend)?.id)
+    let msgID2 = try #require(try store2.allMessages(conversationID: convID2).first?.id)
+    let att2 = try #require(try store2.attachments(messageID: msgID2).first)
+    #expect(att2.status == "missing")
+}
+
+@Test func videoMatchingPrefersExpectedMonth() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 3000, sortTS: 3000)
+    let ts = syncTestTimestamp(year: 2026, month: 12, day: 15)
+    let wrongDir = fixture.accountDir.appendingPathComponent("msg/video/2026-11", isDirectory: true)
+    let rightDir = fixture.accountDir.appendingPathComponent("msg/video/2026-12", isDirectory: true)
+    try FileManager.default.createDirectory(at: wrongDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: rightDir, withIntermediateDirectories: true)
+    let wrongData = Data(repeating: 0x31, count: 47)
+    let rightData = Data(repeating: 0x32, count: 47)
+    try wrongData.write(to: wrongDir.appendingPathComponent("aaa_wrong.mp4"))
+    try rightData.write(to: rightDir.appendingPathComponent("zzz_right.mp4"))
+    let xml = "<videomsg length=\"47\" playlength=\"5\" md5=\"ffffffffffffffffffffffffffffffff\"/>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 43, sortSeq: ts * 1000, createTime: ts, content: xml)
+
+    let report = try fixture.sync()
+    #expect(report.attachmentsStored == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(att.sourceRelPath.contains("/2026-12/"))
+    #expect(try Data(contentsOf: store.media.url(for: try #require(att.storedRelPath))) == rightData)
+}
+
+@Test func fileMatchingPrefersExpectedMonthAndAvoidsAmbiguousSameSize() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 4000, sortTS: 4000)
+    let ts = syncTestTimestamp(year: 2026, month: 12, day: 15)
+    let wrongDir = fixture.accountDir.appendingPathComponent("msg/file/2026-11", isDirectory: true)
+    let rightDir = fixture.accountDir.appendingPathComponent("msg/file/2026-12", isDirectory: true)
+    try FileManager.default.createDirectory(at: wrongDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: rightDir, withIntermediateDirectories: true)
+    let wrongData = Data("wrong-content-16".utf8)
+    let rightData = Data("right-content-16".utf8)
+    #expect(wrongData.count == 16 && rightData.count == 16)
+    try wrongData.write(to: wrongDir.appendingPathComponent("report.txt"))
+    try rightData.write(to: rightDir.appendingPathComponent("report.txt"))
+    let xml = "<msg><appmsg><title>report.txt</title><type>6</type><appattach><totallen>16</totallen><attachid>@cdn_x</attachid><fileext>txt</fileext></appattach><md5>samefilemd5</md5></appmsg></msg>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: (6 << 32) | 49, sortSeq: ts * 1000, createTime: ts, content: xml)
+
+    // 同大小但完全无关的文件：不应猜测（宁可缺失）
+    let ambiguousData = Data("ambiguous-16byte".utf8)
+    let otherA = Data("other-file-16byt".utf8)
+    #expect(ambiguousData.count == 16 && otherA.count == 16)
+    try otherA.write(to: rightDir.appendingPathComponent("other-a.bin"))
+    try ambiguousData.write(to: rightDir.appendingPathComponent("other-b.bin"))
+    let xmlAmbiguous = "<msg><appmsg><title>notfound.bin</title><type>6</type><appattach><totallen>16</totallen><attachid>@cdn_y</attachid><fileext>bin</fileext></appattach><md5>nofilemd5</md5></appmsg></msg>"
+    try fixture.insertMessage(username: friend, localID: 2, rawType: (6 << 32) | 49, sortSeq: ts * 1000 + 1, createTime: ts + 1, content: xmlAmbiguous)
+
+    let report = try fixture.sync()
+    #expect(report.attachmentsStored == 1)
+    #expect(report.attachmentsMissing == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgs = try store.allMessages(conversationID: convID)
+    let msg1 = try #require(msgs.first(where: { $0.localId == 1 }))
+    let att1 = try #require(msg1.attachments.first)
+    #expect(att1.status == "present")
+    #expect(try Data(contentsOf: store.media.url(for: try #require(att1.storedRelPath))) == rightData)
+    let msg2 = try #require(msgs.first(where: { $0.localId == 2 }))
+    #expect(msg2.attachments.first?.status == "missing")
+}
+
+
+@Test func imageCorruptFullFallsBackToThumbAndRepairsCorruptPresent() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 5000, sortTS: 5000)
+    let md5 = "abababababababababababababababab"
+    let xml = "<msg><img md5=\"\(md5)\" length=\"60\" hevc_mid_size=\"60\" cdnthumblength=\"8\" cdnthumbwidth=\"10\" cdnthumbheight=\"20\"/></msg>"
+    let ts = syncTestTimestamp(year: 2026, month: 12, day: 16)
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 3, sortSeq: ts * 1000, createTime: ts, content: xml)
+    let convHash = Insecure.MD5.hash(data: Data(friend.utf8)).map { String(format: "%02x", $0) }.joined()
+    let imgDir = fixture.accountDir.appendingPathComponent("msg/attach/\(convHash)/2026-12/Img", isDirectory: true)
+    try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+    try Data(repeating: 0x41, count: 60 + 31).write(to: imgDir.appendingPathComponent("badfull.dat"))
+    try Data(repeating: 0x42, count: 8 + 31).write(to: imgDir.appendingPathComponent("badfull_t.dat"))
+
+    // fake wx-cli：完整 .dat 输出损坏的大 JPEG（>1KB），缩略图输出小 JPEG
+    let script = fixture.root.appendingPathComponent("fake-corrupt-wxcli.sh")
+    let body = """
+    #!/bin/sh
+    inp=""; out=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -o) shift; out="$1" ;;
+        *.dat) inp="$1" ;;
+      esac
+      shift
+    done
+    case "$inp" in
+      *_t.dat)
+        printf '\\377\\330\\377\\340FAKETHUMB' > "$out"
+        ;;
+      *)
+        printf '\\377\\330\\377\\330' > "$out"
+        dd if=/dev/zero bs=2048 count=1 >> "$out" 2>/dev/null
+        ;;
+    esac
+    exit 0
+    """
+    try body.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    let fakeCli = WxCliTool(executable: script)!
+
+    _ = try fixture.sync(wxCli: fakeCli)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    var att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "thumb")
+
+    // 模拟历史上被错误写成 present 的损坏图片
+    let corrupt = Data([0xFF, 0xD8, 0xFF, 0xD8] + [UInt8](repeating: 0, count: 2048))
+    let corruptStored = try store.media.storeData(corrupt, ext: "jpg")
+    try store.db.execute(
+        "UPDATE attachment SET status='present', sha256=?, stored_rel_path=?, size=?, mime='image/jpeg' WHERE id=?",
+        [.text(corruptStored.sha256), .text(corruptStored.relativePath), .integer(corruptStored.size), .integer(att.id ?? 0)]
+    )
+    store.db.close()
+
+    _ = try fixture.sync(wxCli: fakeCli)
+    let reopened = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { reopened.db.close() }
+    att = try #require(try reopened.attachments(messageID: msgID).first)
+    #expect(att.status == "thumb")
+    let thumbData = try Data(contentsOf: reopened.media.url(for: try #require(att.storedRelPath)))
+    #expect(thumbData.starts(with: [0xFF, 0xD8, 0xFF, 0xE0]))
+}
+
+@Test func videoMatchingDoesNotGuessAmbiguousSameSize() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 5000, sortTS: 5000)
+    let ts = syncTestTimestamp(year: 2026, month: 12, day: 16)
+    let dir = fixture.accountDir.appendingPathComponent("msg/video/2026-12", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try Data(repeating: 0x61, count: 47).write(to: dir.appendingPathComponent("a.mp4"))
+    try Data(repeating: 0x62, count: 47).write(to: dir.appendingPathComponent("b.mp4"))
+    let xml = "<videomsg length=\"47\" playlength=\"5\" md5=\"1234567890abcdef1234567890abcdef\"/>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 43, sortSeq: ts * 1000, createTime: ts, content: xml)
+    let report = try fixture.sync()
+    #expect(report.attachmentsMissing == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "missing")
+}
+
+@Test func videoMatchingUsesHardlinkTable() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 5000, sortTS: 5000)
+    let ts = syncTestTimestamp(year: 2026, month: 12, day: 16)
+    let dir = fixture.accountDir.appendingPathComponent("msg/video/2026-12", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let videoData = Data(repeating: 0x63, count: 47)
+    try videoData.write(to: dir.appendingPathComponent("randomname.mp4"))
+    let md5 = "fedcba0987654321fedcba0987654321"
+    let hdbURL = fixture.dbRoot.appendingPathComponent("hardlink/hardlink.db")
+    try FileManager.default.createDirectory(at: hdbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let hdb = try SQLiteDatabase(path: hdbURL)
+    try hdb.executeScript("""
+    CREATE TABLE video_hardlink_info_v4(md5_hash INTEGER, md5 TEXT, type INTEGER, file_name TEXT, file_size INTEGER, modify_time INTEGER, dir1 INTEGER, dir2 INTEGER, _rowid_ INTEGER PRIMARY KEY ASC, extra_buffer BLOB);
+    CREATE TABLE dir2id(username TEXT PRIMARY KEY);
+    """)
+    try hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, '2026-12')")
+    try hdb.execute("INSERT INTO video_hardlink_info_v4(md5, type, file_name, file_size, dir1, dir2) VALUES (?, 2, 'randomname.mp4', ?, 1, 1)", [.text(md5), .integer(Int64(videoData.count))])
+    hdb.close()
+    let xml = "<videomsg length=\"999\" playlength=\"5\" md5=\"\(md5)\"/>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 43, sortSeq: ts * 1000, createTime: ts, content: xml)
+    let report = try fixture.sync()
+    #expect(report.attachmentsStored == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(try Data(contentsOf: store.media.url(for: try #require(att.storedRelPath))) == videoData)
+}
+
+@Test func voiceZeroByteOutputIsTreatedAsMissing() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 6000, sortTS: 6000)
+    let mediaDB = try SQLiteDatabase(path: fixture.dbRoot.appendingPathComponent("message/media_0.db"))
+    try mediaDB.executeScript("CREATE TABLE VoiceInfo(chat_name_id INTEGER, create_time INTEGER, local_id INTEGER, svr_id INTEGER, voice_data BLOB, data_index TEXT DEFAULT '0');")
+    try mediaDB.execute("INSERT INTO VoiceInfo(chat_name_id, create_time, local_id, svr_id, voice_data) VALUES (1, 6000, 1, 999, ?)", [.blob(Data("SILK".utf8))])
+    mediaDB.close()
+    try fixture.insertMessage(username: friend, localID: 1, serverID: 999, rawType: 34, sortSeq: 6000, createTime: 6000, content: #"<msg><voicemsg voicelength="100"/></msg>"#)
+    let script = fixture.root.appendingPathComponent("fake-empty-voice.sh")
+    let body = """
+    #!/bin/sh
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then shift; out="$1"; fi
+      shift
+    done
+    : > "$out"
+    exit 0
+    """
+    try body.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    let fakeCli = WxCliTool(executable: script)!
+    let report = try fixture.sync(wxCli: fakeCli)
+    #expect(report.attachmentsStored == 0)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    #expect(try store.attachments(messageID: msgID).first?.status == "missing")
+}
+
+
+@Test func stickerMatchingRejectsEncryptedDatFile() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 7000, sortTS: 7000)
+    let md5 = "cafebabecafebabecafebabecafebabe"
+    let ts = syncTestTimestamp(year: 2026, month: 12, day: 17)
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 47, sortSeq: ts * 1000, createTime: ts, content: #"<msg><emoji md5="\#(md5)" len="64"/></msg>"#)
+    let attachDir = fixture.accountDir.appendingPathComponent("msg/attach/random/2026-12/Sticker", isDirectory: true)
+    try FileManager.default.createDirectory(at: attachDir, withIntermediateDirectories: true)
+    // 同 md5 的 .dat 是加密媒体文件，不是表情图片
+    try Data(repeating: 0x7A, count: 64).write(to: attachDir.appendingPathComponent("\(md5).dat"))
+    let report = try fixture.sync()
+    #expect(report.attachmentsStored == 0)
+    #expect(report.attachmentsMissing == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    #expect(try store.attachments(messageID: msgID).first?.status == "missing")
 }

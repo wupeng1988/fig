@@ -45,15 +45,15 @@ public final class MediaStore: Sendable {
         let destination = url(for: rel)
         try ensureDirectories()
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: destination.path) {
+        let existingSize = ((try? FileManager.default.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber)?.int64Value ?? -1
+        if existingSize != Int64(data.count) {
             let tmp = destination.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)")
             do {
                 try data.write(to: tmp, options: .atomic)
                 if FileManager.default.fileExists(atPath: destination.path) {
-                    try? FileManager.default.removeItem(at: tmp)
-                } else {
-                    try FileManager.default.moveItem(at: tmp, to: destination)
+                    try? FileManager.default.removeItem(at: destination)
                 }
+                try FileManager.default.moveItem(at: tmp, to: destination)
             } catch {
                 try? FileManager.default.removeItem(at: tmp)
                 throw FigError.io("写入媒体失败: \(error.localizedDescription)")
@@ -92,9 +92,13 @@ public final class MediaStore: Sendable {
             let rel = Self.relativePath(hash: hash, ext: extToUse)
             let destination = url(for: rel)
             try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: destination.path) {
+            let existingSize = ((try? fm.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber)?.int64Value ?? -1
+            if fm.fileExists(atPath: destination.path), existingSize == total {
                 try? fm.removeItem(at: tmp)
             } else {
+                if fm.fileExists(atPath: destination.path) {
+                    try? fm.removeItem(at: destination)
+                }
                 try fm.moveItem(at: tmp, to: destination)
             }
             return StoredMedia(sha256: hash, relativePath: rel, size: total)

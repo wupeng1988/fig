@@ -121,7 +121,7 @@ final class PreviewWindowManager {
     }
 }
 
-// MARK: - 图片预览（缩放 + 拖拽平移 + 上一张/下一张）
+// MARK: - 图片预览（缩放 + 拖拽平移 + 旋转 + 上一张/下一张）
 
 private struct ImageGalleryWindowView: View {
     let entries: [PreviewImageEntry]
@@ -132,6 +132,7 @@ private struct ImageGalleryWindowView: View {
     @State private var image: NSImage?
     @State private var loadFailed = false
     @State private var zoom: CGFloat = 1
+    @State private var rotationDegrees: Int = 0
     @State private var offset: CGSize = .zero
     @State private var dragStartOffset: CGSize?
     @State private var viewportSize: CGSize = .zero
@@ -155,15 +156,22 @@ private struct ImageGalleryWindowView: View {
                 ZStack {
                     Color.black
                     if let image {
-                        let fit = min(geo.size.width / max(image.size.width, 1), geo.size.height / max(image.size.height, 1))
-                        let displayWidth = max(1, image.size.width * fit * zoom)
-                        let displayHeight = max(1, image.size.height * fit * zoom)
-                        Image(nsImage: image)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: displayWidth, height: displayHeight)
-                            .offset(offset)
-                            .gesture(dragGesture(viewport: geo.size, image: image))
+                        let rotated = rotatedSize(image.size, degrees: rotationDegrees)
+                        let fit = min(geo.size.width / max(rotated.width, 1), geo.size.height / max(rotated.height, 1))
+                        let displayWidth = max(1, rotated.width * fit * zoom)
+                        let displayHeight = max(1, rotated.height * fit * zoom)
+                        let baseWidth = max(1, image.size.width * fit * zoom)
+                        let baseHeight = max(1, image.size.height * fit * zoom)
+                        ZStack {
+                            Image(nsImage: image)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: baseWidth, height: baseHeight)
+                                .rotationEffect(.degrees(Double(rotationDegrees)))
+                        }
+                        .frame(width: displayWidth, height: displayHeight)
+                        .offset(offset)
+                        .gesture(dragGesture(viewport: geo.size, image: image))
                     } else if loadFailed {
                         Text("无法加载图片").foregroundStyle(.secondary)
                     } else {
@@ -178,6 +186,10 @@ private struct ImageGalleryWindowView: View {
             }
         }
         .frame(minWidth: 480, minHeight: 360)
+        .background(ImagePreviewKeyMonitor(
+            onPrevious: { step(-1) },
+            onNext: { step(1) }
+        ))
         .onAppear { load(at: index) }
         .onChange(of: index) { _, newIndex in load(at: newIndex) }
     }
@@ -191,15 +203,31 @@ private struct ImageGalleryWindowView: View {
                 Text("\(index + 1) / \(entries.count)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Button("上一张") { step(-1) }
-                    .disabled(index <= 0)
-                Button("下一张") { step(1) }
-                    .disabled(index >= entries.count - 1)
             }
+            Button("上一张") { step(-1) }
+                .disabled(index <= 0)
+                .help("上一张图片")
+            Button("下一张") { step(1) }
+                .disabled(index >= entries.count - 1)
+                .help("下一张图片")
             Spacer()
             Button("缩小") { setZoom(zoom - 0.25) }
             Button("100%") { setZoom(1) }
             Button("放大") { setZoom(zoom + 0.25) }
+            Button {
+                rotate(by: -90)
+            } label: {
+                Label("左转", systemImage: "rotate.left")
+            }
+            .labelStyle(.titleAndIcon)
+            .help("向左旋转 90°")
+            Button {
+                rotate(by: 90)
+            } label: {
+                Label("右转", systemImage: "rotate.right")
+            }
+            .labelStyle(.titleAndIcon)
+            .help("向右旋转 90°")
             Button {
                 onToggleZoom()
             } label: {
@@ -227,6 +255,7 @@ private struct ImageGalleryWindowView: View {
         image = loaded
         loadFailed = loaded == nil
         zoom = 1
+        rotationDegrees = 0
         offset = .zero
         dragStartOffset = nil
     }
@@ -234,6 +263,21 @@ private struct ImageGalleryWindowView: View {
     private func setZoom(_ newZoom: CGFloat) {
         zoom = min(6, max(0.25, newZoom))
         offset = clampOffset(offset, zoom: zoom)
+    }
+
+    private func rotate(by delta: Int) {
+        rotationDegrees = ((rotationDegrees + delta) % 360 + 360) % 360
+        offset = .zero
+        offset = clampOffset(.zero, zoom: zoom)
+        dragStartOffset = nil
+    }
+
+    private func rotatedSize(_ size: CGSize, degrees: Int) -> CGSize {
+        let normalized = ((degrees % 360) + 360) % 360
+        if normalized == 90 || normalized == 270 {
+            return CGSize(width: size.height, height: size.width)
+        }
+        return size
     }
 
     private func updateViewport(_ size: CGSize) {
@@ -263,15 +307,81 @@ private struct ImageGalleryWindowView: View {
         guard let img = image ?? self.image, vp.width > 0, vp.height > 0, img.size.width > 0, img.size.height > 0 else {
             return .zero
         }
-        let fit = min(vp.width / img.size.width, vp.height / img.size.height)
-        let displayWidth = img.size.width * fit * z
-        let displayHeight = img.size.height * fit * z
+        let rotated = rotatedSize(img.size, degrees: rotationDegrees)
+        let fit = min(vp.width / max(rotated.width, 1), vp.height / max(rotated.height, 1))
+        let displayWidth = rotated.width * fit * z
+        let displayHeight = rotated.height * fit * z
         let maxX = max(0, (displayWidth - vp.width) / 2)
         let maxY = max(0, (displayHeight - vp.height) / 2)
         return CGSize(
             width: min(max(proposed.width, -maxX), maxX),
             height: min(max(proposed.height, -maxY), maxY)
         )
+    }
+}
+
+// MARK: - 图片预览键盘事件（← / → 切换上一张/下一张）
+
+private struct ImagePreviewKeyMonitor: NSViewRepresentable {
+    let onPrevious: () -> Void
+    let onNext: () -> Void
+
+    func makeNSView(context: Context) -> ImagePreviewKeyMonitorView {
+        let view = ImagePreviewKeyMonitorView()
+        view.onPrevious = onPrevious
+        view.onNext = onNext
+        return view
+    }
+
+    func updateNSView(_ nsView: ImagePreviewKeyMonitorView, context: Context) {
+        nsView.onPrevious = onPrevious
+        nsView.onNext = onNext
+    }
+}
+
+final class ImagePreviewKeyMonitorView: NSView {
+    var onPrevious: (() -> Void)?
+    var onNext: (() -> Void)?
+    private var monitor: Any?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeMonitor()
+        guard window != nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let window = self.window, event.window === window else { return event }
+            // 仅处理纯方向键（不带 Command/Option/Control 等修饰键）
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if modifiers.isEmpty {
+                switch event.keyCode {
+                case 123: // ←
+                    self.onPrevious?()
+                    return nil
+                case 124: // →
+                    self.onNext?()
+                    return nil
+                default:
+                    break
+                }
+            }
+            return event
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { removeMonitor() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    deinit {
+        removeMonitor()
+    }
+
+    private func removeMonitor() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
     }
 }
 

@@ -227,7 +227,7 @@ struct MessageBubbleView: View {
     @ViewBuilder private var imageView: some View {
         if let att = message.attachments.first(where: { $0.kind == "image" }), (att.status == "present" || att.status == "thumb"), let url = mediaURL(att) {
             BubbleImageView(url: url, maxWidth: 280, maxHeight: 300) {
-                model.showImagePreview(url: url, title: "图片预览")
+                model.showImagePreview(url: url, title: "图片预览", conversationID: conversation.id, attachmentKind: "image")
             }
         } else if let att = message.attachments.first(where: { $0.kind == "image" }), att.status == "error" {
             Text("[图片解码失败]").foregroundStyle(.secondary)
@@ -239,7 +239,7 @@ struct MessageBubbleView: View {
     @ViewBuilder private var stickerView: some View {
         if let att = message.attachments.first(where: { $0.kind == "sticker" }), (att.status == "present" || att.status == "thumb"), let url = mediaURL(att) {
             BubbleImageView(url: url, maxWidth: 140, maxHeight: 140) {
-                model.showImagePreview(url: url, title: "表情预览")
+                model.showImagePreview(url: url, title: "表情预览", conversationID: conversation.id, attachmentKind: "sticker")
             }
         } else {
             Text("[动画表情不可用]").foregroundStyle(.secondary)

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 typealias FigAttachment = FigCore.Attachment
@@ -41,7 +42,7 @@ private func insertMessage(
     _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sourceID, raw: raw, decoded: decoded)
 }
 
-@Test func htmlExportSingleConversationWithInlineImageAndFile() throws {
+@Test func htmlExportSingleConversationWithExternalImageAndFile() throws {
     let dir = try tempDir("fig-export")
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeStore(accountDirectory: dir.appendingPathComponent("account"))
@@ -86,8 +87,10 @@ private func insertMessage(
 
     let page = result.pages[0]
     let pageHTML = try String(contentsOf: outDir.appendingPathComponent(page.relativePath), encoding: .utf8)
-    #expect(pageHTML.contains("data:image/jpeg;base64,"))
-    #expect(pageHTML.contains("data:image/jpeg;base64,\(imageData.base64EncodedString())"))
+    #expect(!pageHTML.contains("data:image/jpeg;base64,"))
+    #expect(pageHTML.contains("media/\(storedImage.sha256).jpg"))
+    #expect(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("media/\(storedImage.sha256).jpg").path))
+    #expect(try Data(contentsOf: outDir.appendingPathComponent("media/\(storedImage.sha256).jpg")) == imageData)
     #expect(pageHTML.contains("files/report.txt"))
     #expect(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("files/report.txt").path))
     #expect(try Data(contentsOf: outDir.appendingPathComponent("files/report.txt")) == fileData)
@@ -106,6 +109,12 @@ private func insertMessage(
     let appJS = try String(contentsOf: outDir.appendingPathComponent("assets/app.js"), encoding: .utf8)
     #expect(appJS.contains("fig-lightbox"))
     #expect(appJS.contains("msg-image"))
+    #expect(appJS.contains("global-search-panel"))
+    #expect(appJS.contains("runGlobalSearch"))
+    #expect(pageHTML.contains("data-copy="))
+    #expect(pageHTML.contains("search-manifest.js"))
+    #expect(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("assets/search-manifest.js").path))
+    #expect(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("conv/\(HTMLExporter.slug(for: conv))/search.js").path))
     let css = try String(contentsOf: outDir.appendingPathComponent("assets/style.css"), encoding: .utf8)
     #expect(css.contains(".lightbox"))
     #expect(css.contains(".chat-window"))
@@ -118,6 +127,29 @@ private func insertMessage(
     }
     let manifest = try String(contentsOf: outDir.appendingPathComponent("manifest.json"), encoding: .utf8)
     #expect(manifest.contains("\"total_messages\" : 5"))
+    #expect(manifest.contains("\"search_index\" : \"assets/search-manifest.js\""))
+    #expect(manifest.contains("\"conversations\""))
+    #expect(manifest.contains("\"first_preview\""))
+}
+
+@Test func htmlExportEmbedImagesOptionStillInlinesImages() throws {
+    let dir = try tempDir("fig-export-embed")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeStore(accountDirectory: dir.appendingPathComponent("account"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "内嵌图片", lastTimestamp: 1000, sortTimestamp: 1000)
+    let imageData = Data([0xFF, 0xD8, 0xFF, 0xE0, 9, 8, 7, 6])
+    let storedImage = try store.media.storeData(imageData, ext: "jpg")
+    let imageAttachment = FigAttachment(kind: "image", sha256: storedImage.sha256, storedRelPath: storedImage.relativePath, size: storedImage.size, mime: "image/jpeg", status: "present")
+    try insertMessage(store: store, convID: convID, localID: 1, category: "image", searchText: "", payloadJSON: "{}", createTime: 1000, attachments: [imageAttachment], rawType: 3)
+    let conv = try #require(try store.conversation(id: convID))
+    let outDir = dir.appendingPathComponent("export")
+    let result = try HTMLExporter(store: store).export(
+        conversations: [conv], to: outDir,
+        options: HTMLExportOptions(embedImages: true)
+    )
+    let page = try String(contentsOf: outDir.appendingPathComponent(result.pages[0].relativePath), encoding: .utf8)
+    #expect(page.contains("data:image/jpeg;base64,\(imageData.base64EncodedString())"))
+    #expect(!FileManager.default.fileExists(atPath: outDir.appendingPathComponent("media/\(storedImage.sha256).jpg").path))
 }
 
 @Test func htmlExportPaginatesAtMessageBoundaries() throws {
@@ -167,11 +199,13 @@ private func insertMessage(
     let dir = try tempDir("fig-export-big")
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeStore(accountDirectory: dir.appendingPathComponent("account"))
-    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "大图", lastTimestamp: 100, sortTimestamp: 100)
-    let bigImage = Data(repeating: 0xAB, count: 40_000)
-    let stored = try store.media.storeData(bigImage, ext: "jpg")
-    let attachment = FigAttachment(kind: "image", sha256: stored.sha256, storedRelPath: stored.relativePath, size: stored.size, mime: "image/jpeg", status: "present")
-    try insertMessage(store: store, convID: convID, localID: 1, category: "image", searchText: "", payloadJSON: "{}", createTime: 1000, attachments: [attachment], rawType: 3)
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "超长消息", lastTimestamp: 100, sortTimestamp: 100)
+    let hugeText = String(repeating: "超长消息内容", count: 3500)
+    try insertMessage(
+        store: store, convID: convID, localID: 1, category: "text",
+        searchText: hugeText, payloadJSON: MessageDecoderJSON.text(hugeText),
+        createTime: 1000, rawType: 1
+    )
     let conv = try #require(try store.conversation(id: convID))
     let outDir = dir.appendingPathComponent("export")
     let result = try HTMLExporter(store: store).export(
@@ -282,4 +316,214 @@ enum JSONSerializationHelper {
     #expect(js.contains("ArrowRight"))
     #expect(js.contains("applyIndexSearch"))
     #expect(js.contains("fallbackCopy"))
+}
+
+
+private func makeTestJPEG(width: Int, height: Int) -> Data {
+    let image = NSImage(size: NSSize(width: width, height: height))
+    image.lockFocus()
+    NSColor(calibratedRed: 0.85, green: 0.25, blue: 0.35, alpha: 1).setFill()
+    NSRect(x: 0, y: 0, width: width, height: height).fill()
+    NSColor(calibratedRed: 0.2, green: 0.6, blue: 0.8, alpha: 1).setFill()
+    NSRect(x: width / 4, y: height / 4, width: width / 2, height: height / 2).fill()
+    image.unlockFocus()
+    guard let tiff = image.tiffRepresentation,
+          let rep = NSBitmapImageRep(data: tiff),
+          let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) else {
+        return Data()
+    }
+    return jpeg
+}
+
+private func makeTimestamp(year: Int, month: Int, day: Int, hour: Int = 12) -> Int64 {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "UTC")!
+    let date = cal.date(from: DateComponents(year: year, month: month, day: day, hour: hour))!
+    return Int64(date.timeIntervalSince1970)
+}
+
+@Test func htmlExportExternalMediaDedupThumbnailsAndSearchIndex() throws {
+    let dir = try tempDir("fig-export-media")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeStore(accountDirectory: dir.appendingPathComponent("account"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "媒体去重", lastTimestamp: 3000, sortTimestamp: 3000)
+
+    let jpeg = makeTestJPEG(width: 900, height: 700)
+    #expect(!jpeg.isEmpty)
+    let storedImage = try store.media.storeData(jpeg, ext: "jpg")
+    let imageAttachment = FigAttachment(
+        kind: "image", sha256: storedImage.sha256, storedRelPath: storedImage.relativePath,
+        size: storedImage.size, mime: "image/jpeg", width: 900, height: 700, status: "present"
+    )
+    let dayTS = makeTimestamp(year: 2026, month: 3, day: 1)
+    try insertMessage(store: store, convID: convID, localID: 1, category: "image", searchText: "", payloadJSON: "{}", createTime: dayTS, attachments: [imageAttachment], rawType: 3)
+    try insertMessage(store: store, convID: convID, localID: 2, category: "text", searchText: "第一页文本\n第二行", payloadJSON: MessageDecoderJSON.text("第一页文本\n第二行"), createTime: dayTS + 1, rawType: 1)
+    try insertMessage(store: store, convID: convID, localID: 3, category: "image", searchText: "", payloadJSON: "{}", createTime: dayTS + 2, attachments: [imageAttachment], rawType: 3)
+    try insertMessage(store: store, convID: convID, localID: 4, category: "text", searchText: "第二页文本", payloadJSON: MessageDecoderJSON.text("第二页文本"), createTime: dayTS + 3, rawType: 1)
+
+    let conv = try #require(try store.conversation(id: convID))
+    let outDir = dir.appendingPathComponent("export")
+    let result = try HTMLExporter(store: store).export(
+        conversations: [conv], to: outDir,
+        options: HTMLExportOptions(messagesPerPage: 2, exportTitle: "测试导出")
+    )
+    #expect(result.pages.count == 2)
+    #expect(result.pages[0].messageCount == 2)
+    #expect(result.pages[1].messageCount == 2)
+    #expect(result.pages[0].firstPreview.contains("图片") || result.pages[0].firstPreview.contains("[图片]"))
+    #expect(result.pages[1].lastPreview == "第二页文本")
+
+    let mediaDir = outDir.appendingPathComponent("media")
+    let mediaFiles = try FileManager.default.contentsOfDirectory(atPath: mediaDir.path).sorted()
+    #expect(mediaFiles.contains("\(storedImage.sha256).jpg"))
+    #expect(mediaFiles.contains("\(storedImage.sha256)-thumb.jpg"))
+    #expect(mediaFiles.count == 2, "same image should be deduplicated: \(mediaFiles)")
+
+    let p1 = try String(contentsOf: outDir.appendingPathComponent(result.pages[0].relativePath), encoding: .utf8)
+    let p2 = try String(contentsOf: outDir.appendingPathComponent(result.pages[1].relativePath), encoding: .utf8)
+    #expect(!p1.contains("data:image/jpeg;base64,"))
+    #expect(p1.contains("-thumb.jpg"))
+    #expect(p1.contains("data-full=\"../../media/\(storedImage.sha256).jpg\""))
+    #expect(p2.contains("src=\"../../media/\(storedImage.sha256)-thumb.jpg\""))
+    #expect(p1.contains("data-copy=\"第一页文本&#10;第二行\""))
+    #expect(p1.contains("data-context=\"chat\""))
+    #expect(p1.contains("data-rel=\"conv/\(HTMLExporter.slug(for: conv))/part-0001.html\""))
+    #expect(p1.contains("Content-Security-Policy"))
+    #expect(p2.contains("part-0001.html"))
+
+    let index = try String(contentsOf: outDir.appendingPathComponent("index.html"), encoding: .utf8)
+    #expect(index.contains("测试导出"))
+    #expect(index.contains("date-jump"))
+    #expect(index.contains("page-preview"))
+    #expect(index.contains("第一页文本"))
+    #expect(index.contains("第二页文本"))
+    #expect(index.contains("search-manifest.js"))
+
+    let searchManifest = try String(contentsOf: outDir.appendingPathComponent("assets/search-manifest.js"), encoding: .utf8)
+    #expect(searchManifest.contains("FIG_SEARCH_MANIFEST"))
+    #expect(searchManifest.contains("conv/\(HTMLExporter.slug(for: conv))/search.js"))
+    #expect(searchManifest.contains("媒体去重"))
+    let shard = try String(contentsOf: outDir.appendingPathComponent("conv/\(HTMLExporter.slug(for: conv))/search.js"), encoding: .utf8)
+    #expect(shard.contains("FIG_SEARCH_SHARDS"))
+    #expect(shard.contains("第一页文本"))
+    #expect(shard.contains("第二页文本"))
+    #expect(shard.contains("[3,2,")) // 第二页消息记录在第 2 页
+
+    let manifest = try String(contentsOf: outDir.appendingPathComponent("manifest.json"), encoding: .utf8)
+    #expect(manifest.contains("\"version\" : 2"))
+    #expect(manifest.contains("\"page_break_mode\" : \"count\""))
+    #expect(manifest.contains("\"embed_images\" : false"))
+    #expect(manifest.contains("\"total_bytes\""))
+}
+
+@Test func htmlExportSupportsDayMonthPaginationAndDateFiltering() throws {
+    let dir = try tempDir("fig-export-dates")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeStore(accountDirectory: dir.appendingPathComponent("account"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "日期分页", lastTimestamp: 4000, sortTimestamp: 4000)
+    let jan15 = makeTimestamp(year: 2026, month: 1, day: 15)
+    let jan16 = makeTimestamp(year: 2026, month: 1, day: 16)
+    let feb15 = makeTimestamp(year: 2026, month: 2, day: 15)
+    try insertMessage(store: store, convID: convID, localID: 1, category: "text", searchText: "一月十五", payloadJSON: MessageDecoderJSON.text("一月十五"), createTime: jan15, rawType: 1)
+    try insertMessage(store: store, convID: convID, localID: 2, category: "text", searchText: "一月十六", payloadJSON: MessageDecoderJSON.text("一月十六"), createTime: jan16, rawType: 1)
+    try insertMessage(store: store, convID: convID, localID: 3, category: "text", searchText: "二月十五", payloadJSON: MessageDecoderJSON.text("二月十五"), createTime: feb15, rawType: 1)
+    let conv = try #require(try store.conversation(id: convID))
+
+    let dayOut = dir.appendingPathComponent("day")
+    let dayResult = try HTMLExporter(store: store).export(
+        conversations: [conv], to: dayOut,
+        options: HTMLExportOptions(pageBreakMode: .day)
+    )
+    #expect(dayResult.pages.map(\.messageCount) == [1, 1, 1])
+
+    let monthOut = dir.appendingPathComponent("month")
+    let monthResult = try HTMLExporter(store: store).export(
+        conversations: [conv], to: monthOut,
+        options: HTMLExportOptions(pageBreakMode: .month)
+    )
+    #expect(monthResult.pages.map(\.messageCount) == [2, 1])
+
+    let filteredOut = dir.appendingPathComponent("filtered")
+    let start = Int64(jan16 - 12 * 3600)
+    let end = start + 86_400 - 1
+    let filtered = try HTMLExporter(store: store).export(
+        conversations: [conv], to: filteredOut,
+        options: HTMLExportOptions(startTimestamp: start, endTimestamp: end)
+    )
+    #expect(filtered.totalMessages == 1)
+    let filteredPage = try String(contentsOf: filteredOut.appendingPathComponent(filtered.pages[0].relativePath), encoding: .utf8)
+    #expect(filteredPage.contains("一月十六"))
+    #expect(!filteredPage.contains("一月十五"))
+    #expect(!filteredPage.contains("二月十五"))
+}
+
+@Test func htmlExportMediaTogglesAndLinkTargets() throws {
+    let dir = try tempDir("fig-export-toggles")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeStore(accountDirectory: dir.appendingPathComponent("account"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "开关测试", lastTimestamp: 2000, sortTimestamp: 2000)
+    let imageData = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3])
+    let storedImage = try store.media.storeData(imageData, ext: "jpg")
+    let imageAttachment = FigAttachment(kind: "image", sha256: storedImage.sha256, storedRelPath: storedImage.relativePath, size: storedImage.size, mime: "image/jpeg", status: "present")
+    try insertMessage(store: store, convID: convID, localID: 1, category: "image", searchText: "", payloadJSON: "{}", createTime: 1000, attachments: [imageAttachment], rawType: 3)
+    let fileData = Data("hello".utf8)
+    let storedFile = try store.media.storeData(fileData, ext: "txt")
+    let fileAttachment = FigAttachment(kind: "file", sha256: storedFile.sha256, storedRelPath: storedFile.relativePath, size: storedFile.size, mime: "text/plain", originalName: "note.txt", status: "present")
+    try insertMessage(store: store, convID: convID, localID: 2, category: "file", searchText: "note.txt", payloadJSON: #"{"title":"note.txt"}"#, createTime: 1100, attachments: [fileAttachment], rawType: (6 << 32) | 49)
+    let linkPayload = #"{"title":"例子","des":"描述","url":"https://example.com/a?b=1"}"#
+    try insertMessage(store: store, convID: convID, localID: 3, category: "link", searchText: "例子 描述", payloadJSON: linkPayload, createTime: 1200, rawType: (5 << 32) | 49)
+    let conv = try #require(try store.conversation(id: convID))
+
+    let outDir = dir.appendingPathComponent("export")
+    let result = try HTMLExporter(store: store).export(
+        conversations: [conv], to: outDir,
+        options: HTMLExportOptions(includeImages: false, includeFiles: false)
+    )
+    let page = try String(contentsOf: outDir.appendingPathComponent(result.pages[0].relativePath), encoding: .utf8)
+    #expect(page.contains("[图片未导出]"))
+    #expect(page.contains("[文件未导出]"))
+    #expect(!FileManager.default.fileExists(atPath: outDir.appendingPathComponent("media/\(storedImage.sha256).jpg").path))
+    #expect(!FileManager.default.fileExists(atPath: outDir.appendingPathComponent("files/note.txt").path))
+    #expect(page.contains("href=\"https://example.com/a?b=1\""))
+    #expect(page.contains("target=\"_blank\""))
+    #expect(page.contains("rel=\"noopener noreferrer\""))
+
+    let withFilesOut = dir.appendingPathComponent("export-files")
+    let withFiles = try HTMLExporter(store: store).export(
+        conversations: [conv], to: withFilesOut,
+        options: HTMLExportOptions(includeImages: false)
+    )
+    let page2 = try String(contentsOf: withFilesOut.appendingPathComponent(withFiles.pages[0].relativePath), encoding: .utf8)
+    #expect(page2.contains("files/note.txt"))
+    #expect(page2.contains("target=\"_blank\""))
+    #expect(page2.contains(">下载<"))
+}
+
+
+@Test func htmlExportInlineAssetsProducesStandalonePage() throws {
+    let dir = try tempDir("fig-export-inline")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeStore(accountDirectory: dir.appendingPathComponent("account"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "单文件", lastTimestamp: 1000, sortTimestamp: 1000)
+    try insertMessage(store: store, convID: convID, localID: 1, category: "text", searchText: "独立页面", payloadJSON: MessageDecoderJSON.text("独立页面"), createTime: 1000, rawType: 1)
+    let conv = try #require(try store.conversation(id: convID))
+    let outDir = dir.appendingPathComponent("export")
+    let result = try HTMLExporter(store: store).export(
+        conversations: [conv], to: outDir,
+        options: HTMLExportOptions(embedImages: true, inlineAssets: true)
+    )
+    let page = try String(contentsOf: outDir.appendingPathComponent(result.pages[0].relativePath), encoding: .utf8)
+    #expect(page.contains("<style>"))
+    #expect(page.contains("<script>"))
+    #expect(page.contains(".chat-window"))
+    #expect(page.contains("var applyMsgSearch"))
+    #expect(!page.contains("assets/style.css"))
+    #expect(!page.contains("assets/search-manifest.js"))
+    #expect(page.contains("'unsafe-inline'"))
+    let index = try String(contentsOf: outDir.appendingPathComponent("index.html"), encoding: .utf8)
+    #expect(index.contains("<style>"))
+    #expect(index.contains("var applyIndexSearch"))
+    #expect(!index.contains("assets/app.js"))
+    let manifest = try String(contentsOf: outDir.appendingPathComponent("manifest.json"), encoding: .utf8)
+    #expect(manifest.contains("\"inline_assets\" : true"))
 }

@@ -476,9 +476,28 @@ public final class SyncEngine {
         let presentVideos = try store.presentAttachments(kind: "video")
         var incompleteVideos: [PendingAttachmentRow] = []
         for item in presentVideos {
+            guard let rel = item.attachment.storedRelPath, !rel.isEmpty, store.media.exists(rel) else {
+                invalidPresent.append(item)
+                continue
+            }
+            if !MediaResolver.isDecodableVideoFile(store.media.url(for: rel)) {
+                invalidPresent.append(item)
+                if let id = item.attachment.id { corruptAttachmentIDs.insert(id) }
+                continue
+            }
             let expected = Self.expectedVideoLength(from: item.attachment)
             if let expected, expected > 0, item.attachment.size < expected {
                 incompleteVideos.append(item)
+            }
+        }
+        // 其他已 present 但本地文件丢失/被清掉的附件也重新尝试解析
+        for kind in ["file", "voice", "sticker"] {
+            let presentItems = try store.presentAttachments(kind: kind)
+            for item in presentItems {
+                guard let rel = item.attachment.storedRelPath, !rel.isEmpty, store.media.exists(rel) else {
+                    invalidPresent.append(item)
+                    continue
+                }
             }
         }
         let pending = filteredMissing + invalidPresent + incompleteVideos
@@ -508,9 +527,9 @@ public final class SyncEngine {
             guard var first = resolvedList.first else { continue }
             retried += 1
             if first.status == "present" && (item.attachment.status != "present" || corruptAttachmentIDs.contains(attachmentID)) { recovered += 1 }
-            if first.status == "thumb" && item.attachment.status != "thumb" && item.attachment.status != "present" { recovered += 1 }
-            // 对于损坏的 present 附件，如果本次无法解析成功，则回退为 missing 以便 UI 显示占位
-            if first.status != "present" && item.attachment.status == "present" {
+            if first.status == "thumb" && ((item.attachment.status != "thumb" && item.attachment.status != "present") || corruptAttachmentIDs.contains(attachmentID)) { recovered += 1 }
+            // 对于损坏的 present 附件：若能回退缩略图则采用缩略图，否则回退为 missing 以便 UI 显示占位
+            if first.status != "present" && first.status != "thumb" && item.attachment.status == "present" {
                 first.status = "missing"
             }
             // 保持已有有效缩略图（status/path 未变化）不覆盖更新
@@ -543,19 +562,7 @@ public final class SyncEngine {
     }
 
     static func isValidImageFile(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        let data = (try? handle.read(upToCount: 16)) ?? Data()
-        guard data.count >= 4 else { return false }
-        let b = [UInt8](data)
-        if b.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return true } // PNG
-        if b.starts(with: [0xFF, 0xD8, 0xFF]) { return true } // JPEG
-        if b.count >= 6 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38 { return true } // GIF
-        if b.count >= 12, b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46,
-           b[8] == 0x57, b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 { return true } // WebP
-        if b.count >= 8, b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 { return true } // HEIC/AVIF/MP4
-        if b.starts(with: [0x42, 0x4D]) { return true } // BMP
-        return false
+        MediaResolver.isDecodableImageFile(url)
     }
 
     private struct BatchStats {

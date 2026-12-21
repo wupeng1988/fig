@@ -10,9 +10,8 @@ extension ArchiveStore {
     public func recoverFileAndVideoAttachmentsFromCAS(log: (String) -> Void = { _ in }) throws -> Int {
         let rows = try db.query(
             """
-            SELECT id, kind, size, extra_json FROM attachment
+            SELECT id, kind, size, extra_json, original_name FROM attachment
             WHERE kind IN ('file', 'video') AND status IN ('missing', 'error', 'pending')
-              AND (stored_rel_path IS NULL OR stored_rel_path = '')
             ORDER BY id ASC
             """
         )
@@ -23,6 +22,8 @@ extension ArchiveStore {
             let kind: String
             let size: Int64
             let md5s: [String]
+            let ext: String
+            let hadRawMD5: Bool
         }
         struct CasFile {
             let relativePath: String
@@ -39,16 +40,31 @@ extension ArchiveStore {
         var candidates: [Candidate] = []
         for row in rows {
             var md5s: [String] = []
+            var extraExt = ""
+            var hadRawMD5 = false
             if let data = row.stringValue(3).data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 let attrs = (obj["attrs"] as? [String: Any]) ?? [:]
                 for key in ["md5", "newmd5", "rawmd5", "originsourcemd5"] {
-                    if let s = obj[key] as? String, let m = normalizeMD5(s) { md5s.append(m) }
-                    if let s = attrs[key] as? String, let m = normalizeMD5(s) { md5s.append(m) }
+                    for source in [obj, attrs] {
+                        guard let s = source[key] as? String else { continue }
+                        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty, trimmed != "0" else { continue }
+                        hadRawMD5 = true
+                        if let m = normalizeMD5(s) { md5s.append(m) }
+                    }
                 }
+                if let ext = obj["fileext"] as? String { extraExt = ext.lowercased() }
             }
             let uniqueMD5 = Array(Set(md5s)).sorted()
-            candidates.append(Candidate(id: row.int64(0), kind: row.stringValue(1), size: row.int64(2), md5s: uniqueMD5))
+            let originalExt = (row.stringValue(4) as NSString).pathExtension.lowercased()
+            let ext = originalExt.isEmpty ? extraExt : originalExt
+            candidates.append(Candidate(id: row.int64(0), kind: row.stringValue(1), size: row.int64(2), md5s: uniqueMD5, ext: ext, hadRawMD5: hadRawMD5))
+        }
+        // 无 MD5 字段时按唯一大小恢复只适用于：存在扩展名且同 (size, ext) 的缺失候选唯一，避免同大小不同文件误配。
+        var fallbackKeyCounts: [String: Int] = [:]
+        for candidate in candidates where candidate.kind == "file" && candidate.md5s.isEmpty && !candidate.hadRawMD5 && candidate.size > 0 && !candidate.ext.isEmpty {
+            fallbackKeyCounts["\(candidate.size)|\(candidate.ext)", default: 0] += 1
         }
         let wantedSizes = Set(candidates.map { $0.size }.filter { $0 > 0 })
         let fm = FileManager.default
@@ -58,7 +74,7 @@ extension ArchiveStore {
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return 0 }
-        var byMd5: [String: CasFile] = [:]
+        var byMd5: [String: [CasFile]] = [:]
         var bySize: [Int64: [CasFile]] = [:]
         let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
         for case let url as URL in enumerator {
@@ -72,7 +88,7 @@ extension ArchiveStore {
                 ? "media/" + String(filePath.dropFirst(mediaBasePath.count + 1))
                 : url.lastPathComponent
             let file = CasFile(relativePath: rel, size: size, md5: hashes.md5, sha256: hashes.sha256)
-            if byMd5[file.md5] == nil { byMd5[file.md5] = file }
+            byMd5[file.md5, default: []].append(file)
             bySize[size, default: []].append(file)
         }
         var recovered = 0
@@ -80,11 +96,17 @@ extension ArchiveStore {
         for candidate in candidates {
             var hit: CasFile?
             for md5 in candidate.md5s {
-                if let file = byMd5[md5] { hit = file; break }
+                guard let files = byMd5[md5], !files.isEmpty else { continue }
+                // 同内容可能有多份不同扩展名的 CAS 副本，优先扩展名与消息文件一致的
+                hit = files.first(where: { !candidate.ext.isEmpty && ($0.relativePath as NSString).pathExtension.lowercased() == candidate.ext }) ?? files[0]
+                break
             }
-            if hit == nil, candidate.kind == "file", candidate.md5s.isEmpty, candidate.size > 0,
-               let files = bySize[candidate.size], files.count == 1 {
-                hit = files[0]
+            if hit == nil, candidate.kind == "file", candidate.md5s.isEmpty, !candidate.hadRawMD5, candidate.size > 0, !candidate.ext.isEmpty {
+                let key = "\(candidate.size)|\(candidate.ext)"
+                if fallbackKeyCounts[key] == 1, let files = bySize[candidate.size] {
+                    let matching = files.filter { ($0.relativePath as NSString).pathExtension.lowercased() == candidate.ext }
+                    if matching.count == 1 { hit = matching[0] }
+                }
             }
             guard let file = hit else { continue }
             try db.execute(
