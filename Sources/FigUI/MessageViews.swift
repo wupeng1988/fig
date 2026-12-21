@@ -140,11 +140,28 @@ struct MessageBubbleView: View {
         return model.senderDisplayName(for: message.senderUsername, conversation: conversation)
     }
 
+    private static func dynamicColor(light: NSColor, dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        })
+    }
+
     private var bubbleBackground: Color {
         switch message.direction {
-        case "outgoing": return Color.accentColor.opacity(0.18)
-        case "system": return Color.clear
-        default: return Color(nsColor: .controlBackgroundColor)
+        case "outgoing":
+            // 微信风格淡绿色气泡（#95EC69），暗色模式下压暗避免刺眼
+            return Self.dynamicColor(
+                light: NSColor(red: 0x95 / 255.0, green: 0xEC / 255.0, blue: 0x69 / 255.0, alpha: 1),
+                dark: NSColor(red: 0x3A / 255.0, green: 0x5C / 255.0, blue: 0x38 / 255.0, alpha: 1)
+            )
+        case "system":
+            return Color.clear
+        default:
+            // 对方消息：微信风格淡灰色气泡（#F2F2F2）
+            return Self.dynamicColor(
+                light: NSColor(red: 0xF2 / 255.0, green: 0xF2 / 255.0, blue: 0xF2 / 255.0, alpha: 1),
+                dark: NSColor(white: 0.24, alpha: 1)
+            )
         }
     }
 
