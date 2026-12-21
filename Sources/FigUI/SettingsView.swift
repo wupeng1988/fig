@@ -62,6 +62,10 @@ struct SettingsView: View {
                         get: { model.syncOfficialAccounts },
                         set: { model.setSyncOfficialAccounts($0) }
                     ))
+                    Toggle("同步企业微信用户会话（默认开启）", isOn: Binding(
+                        get: { model.syncWeComUsers },
+                        set: { model.setSyncWeComUsers($0) }
+                    ))
                     Toggle("语音消息转文字（需要 whisper-cli 与模型）", isOn: Binding(
                         get: { model.voiceTranscriptionEnabled },
                         set: { model.setVoiceTranscriptionEnabled($0) }

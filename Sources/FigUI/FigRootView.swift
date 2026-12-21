@@ -170,6 +170,16 @@ public struct FigRootView: View {
         .padding(12)
     }
 
+    private var emptyConversationListTitle: String {
+        if model.showingOfficialGroup {
+            return model.officialConversations.isEmpty ? "暂无公众号/服务号会话" : "没有匹配的会话"
+        }
+        if model.showingWeComGroup {
+            return model.weComConversations.isEmpty ? "暂无企业微信用户会话" : "没有匹配的会话"
+        }
+        return model.conversations.isEmpty ? "暂无会话" : "没有匹配的会话"
+    }
+
     private var conversationList: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
@@ -193,25 +203,60 @@ public struct FigRootView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     Divider()
-                } else if model.shouldShowOfficialGroupEntry {
-                    OfficialGroupRow(
-                        count: model.filteredOfficialConversations.count,
-                        latest: model.officialConversations.first,
-                        onSelect: { model.enterOfficialGroup() }
-                    )
+                } else if model.showingWeComGroup {
+                    HStack(spacing: 8) {
+                        Button {
+                            model.leaveWeComGroup()
+                        } label: {
+                            Label("返回", systemImage: "chevron.left")
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .buttonStyle(.link)
+                        Text("企业微信用户")
+                            .font(.callout)
+                            .fontWeight(.semibold)
+                        Spacer()
+                        Text("\(model.filteredWeComConversations.count) 个")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
                     Divider()
+                } else {
+                    if model.shouldShowWeComGroupEntry {
+                        WeComGroupRow(
+                            count: model.filteredWeComConversations.count,
+                            latest: model.weComConversations.first,
+                            onSelect: { model.enterWeComGroup() }
+                        )
+                        Divider()
+                    }
+                    if model.shouldShowOfficialGroupEntry {
+                        OfficialGroupRow(
+                            count: model.filteredOfficialConversations.count,
+                            latest: model.officialConversations.first,
+                            onSelect: { model.enterOfficialGroup() }
+                        )
+                        Divider()
+                    }
                 }
 
                 if model.filteredConversations.isEmpty {
                     VStack(spacing: 8) {
-                        Text(model.showingOfficialGroup ? (model.officialConversations.isEmpty ? "暂无公众号/服务号会话" : "没有匹配的会话") : (model.conversations.isEmpty ? "暂无会话" : "没有匹配的会话"))
+                        Text(emptyConversationListTitle)
                             .foregroundStyle(.secondary)
                         if model.showingOfficialGroup && model.officialConversations.isEmpty {
                             Text("如未同步公众号/服务号，可在设置中开启「同步公众号 / 服务号等非普通会话」。")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                                 .multilineTextAlignment(.center)
-                        } else if model.conversations.isEmpty {
+                        } else if model.showingWeComGroup && model.weComConversations.isEmpty {
+                            Text("如未同步企业微信用户会话，可在设置中开启「同步企业微信用户会话」。")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                        } else if !model.showingOfficialGroup && !model.showingWeComGroup && model.conversations.isEmpty {
                             Text("首次使用请点击「同步」。若为外部存储，请确认硬盘已连接。")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
@@ -410,6 +455,9 @@ public struct FigRootView: View {
                             if model.isOfficialAccount(conversation) {
                                 TagView(text: "公众号", color: .orange)
                             }
+                            if model.isWeComUser(conversation) {
+                                TagView(text: "企业微信", color: .teal)
+                            }
                         }
                         Text("\(conversation.username) · 已加载 \(model.messages.count) 条")
                             .font(.caption)
@@ -546,6 +594,9 @@ struct ConversationRow: View {
                     if isOfficial {
                         TagView(text: "公众号", color: .orange)
                     }
+                    if isWeCom {
+                        TagView(text: "企业微信", color: .teal)
+                    }
                     Spacer()
                     Text(FigFormat.shortTime(max(conversation.sortTimestamp, conversation.lastTimestamp)))
                         .font(.caption2)
@@ -572,9 +623,14 @@ struct ConversationRow: View {
         conversation.kind == "official" || conversation.username.hasPrefix("gh_")
     }
 
+    private var isWeCom: Bool {
+        conversation.kind == "openim" || conversation.username.contains("@openim")
+    }
+
     private var summaryText: String {
         if !conversation.summary.isEmpty { return conversation.summary }
         if isOfficial && !conversation.included { return "未同步（可在设置中开启同步公众号/服务号）" }
+        if isWeCom && !conversation.included { return "未同步（可在设置中开启同步企业微信用户会话）" }
         if isGroup { return "群聊" }
         return ""
     }
@@ -612,6 +668,48 @@ struct OfficialGroupRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("公众号/服务号消息")
+                        .font(.callout)
+                        .fontWeight(.medium)
+                    Spacer()
+                    if let latest {
+                        Text(FigFormat.shortTime(max(latest.sortTimestamp, latest.lastTimestamp)))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                Text(count > 0 ? "\(count) 个会话" : "暂无会话")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Image(systemName: "chevron.right")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+    }
+}
+
+struct WeComGroupRow: View {
+    let count: Int
+    let latest: Conversation?
+    let onSelect: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(LinearGradient(colors: [Color.teal.opacity(0.9), Color.blue.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                Image(systemName: "building.2.fill")
+                    .foregroundStyle(.white)
+                    .font(.system(size: 17))
+            }
+            .frame(width: 38, height: 38)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("企业微信用户")
                         .font(.callout)
                         .fontWeight(.medium)
                     Spacer()

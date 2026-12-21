@@ -418,6 +418,7 @@ private func makeTempDir(_ name: String = "fig-test") throws -> URL {
     try FileManager.default.createDirectory(at: customRoot, withIntermediateDirectories: true)
     try config.setString(customRoot.path, for: SettingsKey.storageRoot)
     try config.setBool(true, for: SettingsKey.syncOfficialAccounts)
+    try config.setBool(false, for: SettingsKey.syncWeComUsers)
     try config.setBool(true, for: SettingsKey.dataProtectionEnabled)
     try config.setBool(true, for: SettingsKey.onboardingCompleted)
     try config.setString("acct-other", for: SettingsKey.lastSelectedAccount)
@@ -458,6 +459,7 @@ private func makeTempDir(_ name: String = "fig-test") throws -> URL {
     // 偏好设置保留
     #expect(config.storageRoot.path == customRoot.path)
     #expect(config.bool(for: SettingsKey.syncOfficialAccounts, default: false))
+    #expect(config.bool(for: SettingsKey.syncWeComUsers, default: true) == false)
     #expect(config.bool(for: SettingsKey.onboardingCompleted, default: false))
     config.db.close()
 }

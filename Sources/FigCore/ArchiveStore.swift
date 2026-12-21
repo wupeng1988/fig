@@ -57,6 +57,7 @@ public final class ArchiveStore {
               sort_timestamp = MAX(conversation.sort_timestamp, excluded.sort_timestamp),
               summary = CASE WHEN excluded.summary <> '' THEN excluded.summary ELSE conversation.summary END,
               source_type = excluded.source_type,
+              included = excluded.included,
               extra_json = excluded.extra_json,
               updated_at = excluded.updated_at
             """,

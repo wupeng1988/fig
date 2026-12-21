@@ -187,6 +187,7 @@ public final class ConfigStore {
 public enum SettingsKey {
     public static let storageRoot = "storage_root"
     public static let syncOfficialAccounts = "sync_official_accounts"
+    public static let syncWeComUsers = "sync_wecom_users"
     public static let autoBackupAfterSync = "auto_backup_after_sync"
     public static let aliyunBackupEnabled = "aliyun_backup_enabled"
     public static let cloudRemoteRoot = "cloud_remote_root"

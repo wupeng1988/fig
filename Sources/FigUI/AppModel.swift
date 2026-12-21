@@ -34,6 +34,7 @@ public final class AppModel: ObservableObject {
     @Published public var conversations: [Conversation] = []
     @Published public var filterText: String = ""
     @Published public var showingOfficialGroup = false
+    @Published public var showingWeComGroup = false
     @Published public var selectedConversationID: Int64?
     @Published public var messages: [StoredMessage] = []
     @Published public var hasMoreOlder = false
@@ -64,6 +65,7 @@ public final class AppModel: ObservableObject {
 
     // 设置镜像
     @Published public var syncOfficialAccounts = false
+    @Published public var syncWeComUsers = true
     @Published public var autoBackupAfterSync = false
     @Published public var aliyunBackupEnabled = false
     @Published public var aliyunTokenValid = false
@@ -93,6 +95,11 @@ public final class AppModel: ObservableObject {
         c.kind == "official" || c.username.hasPrefix("gh_")
     }
 
+    /// 企业微信联系人（微信与企微互通会话）。
+    public func isWeComUser(_ c: Conversation) -> Bool {
+        c.kind == "openim" || c.username.contains("@openim")
+    }
+
     public func isGroupConversation(_ c: Conversation) -> Bool {
         c.kind == "group" || c.username.hasSuffix("@chatroom")
     }
@@ -109,10 +116,14 @@ public final class AppModel: ObservableObject {
         conversations.filter { isOfficialAccount($0) }
     }
 
+    public var weComConversations: [Conversation] {
+        conversations.filter { isWeComUser($0) }
+    }
+
     public var filteredNormalConversations: [Conversation] {
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return conversations.filter { c in
-            !isOfficialAccount(c) && (q.isEmpty || matchesFilter(c, query: q))
+            !isOfficialAccount(c) && !isWeComUser(c) && (q.isEmpty || matchesFilter(c, query: q))
         }
     }
 
@@ -124,24 +135,51 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    /// 当前侧栏显示的会话列表（普通会话或公众号组内会话）。
+    public var filteredWeComConversations: [Conversation] {
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return weComConversations.filter { c in
+            q.isEmpty || matchesFilter(c, query: q)
+                || "企业微信用户".lowercased().contains(q)
+        }
+    }
+
+    /// 当前侧栏显示的会话列表（普通会话、企业微信用户组或公众号组内会话）。
     public var filteredConversations: [Conversation] {
-        showingOfficialGroup ? filteredOfficialConversations : filteredNormalConversations
+        if showingOfficialGroup { return filteredOfficialConversations }
+        if showingWeComGroup { return filteredWeComConversations }
+        return filteredNormalConversations
     }
 
     public var shouldShowOfficialGroupEntry: Bool {
-        guard !showingOfficialGroup, !officialConversations.isEmpty else { return false }
+        guard !showingOfficialGroup, !showingWeComGroup, !officialConversations.isEmpty else { return false }
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return true }
         return !filteredOfficialConversations.isEmpty || "公众号/服务号消息".contains(q)
     }
 
+    public var shouldShowWeComGroupEntry: Bool {
+        guard !showingWeComGroup, !showingOfficialGroup, !weComConversations.isEmpty else { return false }
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty { return true }
+        return !filteredWeComConversations.isEmpty || "企业微信用户".contains(q)
+    }
+
     public func enterOfficialGroup() {
+        showingWeComGroup = false
         showingOfficialGroup = true
     }
 
     public func leaveOfficialGroup() {
         showingOfficialGroup = false
+    }
+
+    public func enterWeComGroup() {
+        showingOfficialGroup = false
+        showingWeComGroup = true
+    }
+
+    public func leaveWeComGroup() {
+        showingWeComGroup = false
     }
 
     public var selectedConversation: Conversation? {
@@ -310,6 +348,7 @@ public final class AppModel: ObservableObject {
     private func loadSettings() {
         guard let config else { return }
         syncOfficialAccounts = config.bool(for: SettingsKey.syncOfficialAccounts, default: false)
+        syncWeComUsers = config.bool(for: SettingsKey.syncWeComUsers, default: true)
         autoBackupAfterSync = config.bool(for: SettingsKey.autoBackupAfterSync, default: false)
         aliyunBackupEnabled = config.bool(for: SettingsKey.aliyunBackupEnabled, default: false)
         aliyunTokenValid = false
@@ -443,6 +482,7 @@ public final class AppModel: ObservableObject {
         conversations = []
         showSearchResults = false
         showingOfficialGroup = false
+        showingWeComGroup = false
         openSelectedAccount()
     }
 
@@ -567,6 +607,7 @@ public final class AppModel: ObservableObject {
         showSearchResults = false
         if let id, let conv = conversations.first(where: { $0.id == id }) {
             showingOfficialGroup = isOfficialAccount(conv)
+            showingWeComGroup = isWeComUser(conv)
         }
         guard let id else {
             messages = []
@@ -653,6 +694,7 @@ public final class AppModel: ObservableObject {
         showSearchResults = false
         if let conv = conversations.first(where: { $0.id == hit.conversationID }) {
             showingOfficialGroup = isOfficialAccount(conv)
+            showingWeComGroup = isWeComUser(conv)
         }
         highlightedMessageID = hit.messageID
         Task { @MainActor [weak self] in
@@ -698,6 +740,7 @@ public final class AppModel: ObservableObject {
         }
         let accountDir = FigPaths.accountDirectory(root: config.storageRoot(for: selectedAccountID), accountID: selectedAccountID)
         let includeOfficial = syncOfficialAccounts
+        let includeWeCom = syncWeComUsers
         let overlap: Int64 = 24 * 3600
         let wx = wxCli
         let accountID = selectedAccountID
@@ -729,7 +772,7 @@ public final class AppModel: ObservableObject {
                 let engine = try SyncEngine(account: wechatAccount, archiveDirectory: accountDir, sourceRoot: sourceRoot, wxCli: wx, password: dbPassword)
                 defer { engine.store.db.close() }
                 let report = try engine.sync(
-                    options: SyncOptions(includeOfficialAccounts: includeOfficial, rescanOverlapSeconds: overlap, resolveMedia: true, forceAttachmentRetry: forceAttachmentRetry),
+                    options: SyncOptions(includeOfficialAccounts: includeOfficial, includeWeComUsers: includeWeCom, rescanOverlapSeconds: overlap, resolveMedia: true, forceAttachmentRetry: forceAttachmentRetry),
                     log: log, progress: progress,
                     isCancelled: { cancelToken.isCancelled }
                 )
@@ -979,6 +1022,11 @@ public final class AppModel: ObservableObject {
     public func setSyncOfficialAccounts(_ value: Bool) {
         syncOfficialAccounts = value
         try? config?.setBool(value, for: SettingsKey.syncOfficialAccounts)
+    }
+
+    public func setSyncWeComUsers(_ value: Bool) {
+        syncWeComUsers = value
+        try? config?.setBool(value, for: SettingsKey.syncWeComUsers)
     }
 
     public func setAutoBackupAfterSync(_ value: Bool) {
@@ -1296,6 +1344,7 @@ public final class AppModel: ObservableObject {
         conversations = []
         showSearchResults = false
         showingOfficialGroup = false
+        showingWeComGroup = false
         searchQuery = ""
         filterText = ""
         searchResults = []

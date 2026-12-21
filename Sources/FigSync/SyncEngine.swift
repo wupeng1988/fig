@@ -4,6 +4,8 @@ import FigWeChatSource
 
 public struct SyncOptions: Sendable {
     public var includeOfficialAccounts: Bool
+    /// 是否同步企业微信联系人（username 含 @openim）的会话，默认开启。
+    public var includeWeComUsers: Bool
     public var rescanOverlapSeconds: Int64
     public var resolveMedia: Bool
     public var batchSize: Int
@@ -11,12 +13,14 @@ public struct SyncOptions: Sendable {
 
     public init(
         includeOfficialAccounts: Bool = false,
+        includeWeComUsers: Bool = true,
         rescanOverlapSeconds: Int64 = 24 * 3600,
         resolveMedia: Bool = true,
         batchSize: Int = 200,
         forceAttachmentRetry: Bool = false
     ) {
         self.includeOfficialAccounts = includeOfficialAccounts
+        self.includeWeComUsers = includeWeComUsers
         self.rescanOverlapSeconds = rescanOverlapSeconds
         self.resolveMedia = resolveMedia
         self.batchSize = batchSize
@@ -184,7 +188,12 @@ public final class SyncEngine {
             for session in sessions {
                 if session.username == "@placeholder_foldgroup" { continue }
                 let kind = Self.kind(for: session.username)
-                let included = options.includeOfficialAccounts || kind != "official"
+                let included: Bool
+                switch kind {
+                case "official": included = options.includeOfficialAccounts
+                case "openim": included = options.includeWeComUsers
+                default: included = true
+                }
                 let contact = contactMap[session.username]
                 let display = contact?.displayName ?? (session.lastSenderDisplayName.isEmpty ? session.username : session.lastSenderDisplayName)
                 let convID = try store.upsertConversation(

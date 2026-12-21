@@ -402,6 +402,33 @@ struct SyncFixture {
     #expect(try store.totalMessageCount() == 1)
 }
 
+@Test func weComUsersIncludedByDefaultAndCanBeDisabled() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let wecom = "25984983770513391@openim"
+    try fixture.addContact(username: wecom, nick: "企微联系人", remark: "企微备注")
+    try fixture.addSession(username: wecom, lastTS: 1500, sortTS: 1500)
+    try fixture.insertMessage(username: wecom, localID: 1, rawType: 1, sortSeq: 1500, content: "企业微信消息")
+
+    // 关闭开关：不同步企业微信用户会话，但仍记录会话为未包含
+    var report = try fixture.sync(options: SyncOptions(includeOfficialAccounts: false, includeWeComUsers: false, rescanOverlapSeconds: 0, resolveMedia: false))
+    #expect(report.conversationsTotal == 0)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let conv = try #require(try store.conversation(username: wecom))
+    #expect(conv.kind == "openim")
+    #expect(conv.displayName == "企微备注")
+    #expect(conv.included == false)
+    #expect(try store.totalMessageCount() == 0)
+
+    // 默认开启：不传 includeWeComUsers 时同步企业微信用户会话
+    report = try fixture.sync(options: SyncOptions(includeOfficialAccounts: false, rescanOverlapSeconds: 0, resolveMedia: false))
+    #expect(report.conversationsTotal == 1)
+    #expect(report.messagesInserted == 1)
+    #expect(try store.totalMessageCount() == 1)
+    #expect(try store.conversation(username: wecom)?.included == true)
+}
+
 @Test func syncEngineResolvesImageAndFileAttachmentsIntoCAS() throws {
     let fixture = try SyncFixture()
     defer { fixture.cleanup() }
