@@ -34,7 +34,6 @@ public final class AppModel: ObservableObject {
     @Published public var conversations: [Conversation] = []
     @Published public var filterText: String = ""
     @Published public var showingOfficialGroup = false
-    @Published public var showingWeComGroup = false
     @Published public var selectedConversationID: Int64?
     @Published public var messages: [StoredMessage] = []
     @Published public var hasMoreOlder = false
@@ -116,14 +115,10 @@ public final class AppModel: ObservableObject {
         conversations.filter { isOfficialAccount($0) }
     }
 
-    public var weComConversations: [Conversation] {
-        conversations.filter { isWeComUser($0) }
-    }
-
     public var filteredNormalConversations: [Conversation] {
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return conversations.filter { c in
-            !isOfficialAccount(c) && !isWeComUser(c) && (q.isEmpty || matchesFilter(c, query: q))
+            !isOfficialAccount(c) && (q.isEmpty || matchesFilter(c, query: q))
         }
     }
 
@@ -135,51 +130,24 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public var filteredWeComConversations: [Conversation] {
-        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return weComConversations.filter { c in
-            q.isEmpty || matchesFilter(c, query: q)
-                || "企业微信用户".lowercased().contains(q)
-        }
-    }
-
-    /// 当前侧栏显示的会话列表（普通会话、企业微信用户组或公众号组内会话）。
+    /// 当前侧栏显示的会话列表（普通会话或公众号组内会话）。
     public var filteredConversations: [Conversation] {
-        if showingOfficialGroup { return filteredOfficialConversations }
-        if showingWeComGroup { return filteredWeComConversations }
-        return filteredNormalConversations
+        showingOfficialGroup ? filteredOfficialConversations : filteredNormalConversations
     }
 
     public var shouldShowOfficialGroupEntry: Bool {
-        guard !showingOfficialGroup, !showingWeComGroup, !officialConversations.isEmpty else { return false }
+        guard !showingOfficialGroup, !officialConversations.isEmpty else { return false }
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return true }
         return !filteredOfficialConversations.isEmpty || "公众号/服务号消息".contains(q)
     }
 
-    public var shouldShowWeComGroupEntry: Bool {
-        guard !showingWeComGroup, !showingOfficialGroup, !weComConversations.isEmpty else { return false }
-        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if q.isEmpty { return true }
-        return !filteredWeComConversations.isEmpty || "企业微信用户".contains(q)
-    }
-
     public func enterOfficialGroup() {
-        showingWeComGroup = false
         showingOfficialGroup = true
     }
 
     public func leaveOfficialGroup() {
         showingOfficialGroup = false
-    }
-
-    public func enterWeComGroup() {
-        showingOfficialGroup = false
-        showingWeComGroup = true
-    }
-
-    public func leaveWeComGroup() {
-        showingWeComGroup = false
     }
 
     public var selectedConversation: Conversation? {
@@ -482,7 +450,6 @@ public final class AppModel: ObservableObject {
         conversations = []
         showSearchResults = false
         showingOfficialGroup = false
-        showingWeComGroup = false
         openSelectedAccount()
     }
 
@@ -607,7 +574,6 @@ public final class AppModel: ObservableObject {
         showSearchResults = false
         if let id, let conv = conversations.first(where: { $0.id == id }) {
             showingOfficialGroup = isOfficialAccount(conv)
-            showingWeComGroup = isWeComUser(conv)
         }
         guard let id else {
             messages = []
@@ -694,7 +660,6 @@ public final class AppModel: ObservableObject {
         showSearchResults = false
         if let conv = conversations.first(where: { $0.id == hit.conversationID }) {
             showingOfficialGroup = isOfficialAccount(conv)
-            showingWeComGroup = isWeComUser(conv)
         }
         highlightedMessageID = hit.messageID
         Task { @MainActor [weak self] in
@@ -1344,7 +1309,6 @@ public final class AppModel: ObservableObject {
         conversations = []
         showSearchResults = false
         showingOfficialGroup = false
-        showingWeComGroup = false
         searchQuery = ""
         filterText = ""
         searchResults = []
