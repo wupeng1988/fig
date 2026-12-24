@@ -14,6 +14,18 @@ public struct ProcessResult: Sendable {
 }
 
 public enum ProcessRunner {
+    private final class OutputBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        func set(_ value: Data) {
+            lock.lock(); data = value; lock.unlock()
+        }
+        func get() -> Data {
+            lock.lock(); defer { lock.unlock() }
+            return data
+        }
+    }
+
     public static func run(executable: URL, arguments: [String], timeout: TimeInterval? = 120) throws -> ProcessResult {
         let process = Process()
         process.executableURL = executable
@@ -24,31 +36,60 @@ public enum ProcessRunner {
         process.standardOutput = outPipe
         process.standardError = errPipe
         try process.run()
+
+        // 并发读取 stdout/stderr：否则子进程输出超过管道缓冲区（约 64KB）会阻塞在写入，
+        // 父进程却等待其退出，直到超时才解除 -> 死锁。
+        let outBox = OutputBox()
+        let errBox = OutputBox()
+        let readers = DispatchGroup()
+        readers.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outBox.set(data)
+            readers.leave()
+        }
+        readers.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errBox.set(data)
+            readers.leave()
+        }
+
+        var timedOut = false
         if let timeout {
             let deadline = Date().addingTimeInterval(timeout)
             while process.isRunning && Date() < deadline {
                 usleep(50_000)
             }
             if process.isRunning {
+                timedOut = true
                 process.terminate()
-                process.waitUntilExit()
-                let out = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let err = errPipe.fileHandleForReading.readDataToEndOfFile()
-                return ProcessResult(
-                    status: -1,
-                    stdout: String(data: out, encoding: .utf8) ?? "",
-                    stderr: (String(data: err, encoding: .utf8) ?? "") + "\n进程超时（\(Int(timeout))s）"
-                )
+                let termDeadline = Date().addingTimeInterval(1.0)
+                while process.isRunning && Date() < termDeadline {
+                    usleep(20_000)
+                }
+                if process.isRunning {
+                    // SIGTERM 未生效：强杀，避免 waitUntilExit 永久挂起
+                    kill(process.processIdentifier, SIGKILL)
+                }
             }
+            process.waitUntilExit()
         } else {
             process.waitUntilExit()
         }
-        let out = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let err = errPipe.fileHandleForReading.readDataToEndOfFile()
+
+        // 子进程已退出后管道通常会立即 EOF；等待读取线程收尾（超时场景只短暂等待，避免被遗留的后台子进程拖住）
+        _ = readers.wait(timeout: .now() + (timedOut ? 0.5 : 3))
+
+        let stdout = String(data: outBox.get(), encoding: .utf8) ?? ""
+        var stderr = String(data: errBox.get(), encoding: .utf8) ?? ""
+        if timedOut {
+            stderr += "\n进程超时（\(Int(timeout ?? 0))s）"
+        }
         return ProcessResult(
-            status: process.terminationStatus,
-            stdout: String(data: out, encoding: .utf8) ?? "",
-            stderr: String(data: err, encoding: .utf8) ?? ""
+            status: timedOut ? -1 : process.terminationStatus,
+            stdout: stdout,
+            stderr: stderr
         )
     }
 }

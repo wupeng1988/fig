@@ -11,10 +11,22 @@ public final class MediaResolver {
     private let media: MediaStore
     private var fileNameIndexCache: [String: [URL]]?
     private var allIndexedFiles: [URL] = []
-    private var attachDatFilesCache: [String: [URL]] = [:]
+    private var fileMetaCache: [String: (size: Int64, mtime: Int64)] = [:]
+    private var filesBySize: [Int64: [URL]] = [:]
+    private var sortedFileSizes: [Int64] = []
+    private var filePoolIndex: FilePoolIndex?
+    private var fallbackPoolIndex: FilePoolIndex?
     private var videoFilesCache: [URL]?
     private var hardlinkDB: SQLiteDatabase?
     private var dir2Names: [Int64: String]?
+    private var voiceDatabaseCache: [(url: URL, db: SQLiteDatabase, nameMap: [String: Int64])]?
+
+    private struct FilePoolIndex {
+        let all: [URL]
+        let byName: [String: [URL]]
+        let bySizeExt: [String: [URL]]
+        let bySize: [Int64: [URL]]
+    }
 
     public init(account: WeChatAccount, sourceRoot: URL, mediaStore: MediaStore, wxCli: WxCliTool? = WxCliTool(), fileManager: FileManager = .default) {
         self.account = account
@@ -26,6 +38,7 @@ public final class MediaResolver {
 
     deinit {
         hardlinkDB?.close()
+        voiceDatabaseCache?.forEach { $0.db.close() }
     }
 
     /// 解析并归档一批附件；不抛错，无法解析的附件标记为 missing/error。
@@ -71,11 +84,19 @@ public final class MediaResolver {
     public func refreshIndexes() {
         fileNameIndexCache = nil
         allIndexedFiles = []
-        attachDatFilesCache = [:]
+        fileMetaCache = [:]
+        filesBySize = [:]
+        sortedFileSizes = []
+        filePoolIndex = nil
+        fallbackPoolIndex = nil
         videoFilesCache = nil
         dir2Names = nil
         hardlinkDB?.close()
         hardlinkDB = nil
+        if let voiceDatabaseCache {
+            voiceDatabaseCache.forEach { $0.db.close() }
+            self.voiceDatabaseCache = nil
+        }
     }
 
     // MARK: - Candidate helpers
@@ -177,7 +198,7 @@ public final class MediaResolver {
     private func resolveImage(_ attachment: inout Attachment, message: SourceMessageRow, media: MediaStore, tmpDir: URL) throws {
         let md5s = md5Candidates(from: attachment)
         guard !md5s.isEmpty else {
-            attachment.status = "missing"
+            markMissing(&attachment)
             return
         }
         let lengths = expectedImageLengths(attachment)
@@ -239,7 +260,13 @@ public final class MediaResolver {
                 return
             }
         }
+        markMissing(&attachment)
+    }
+
+    private func markMissing(_ attachment: inout Attachment) {
         attachment.status = "missing"
+        attachment.sha256 = nil
+        attachment.storedRelPath = nil
     }
 
     private func decodeAndStoreImage(
@@ -257,10 +284,14 @@ public final class MediaResolver {
             guard let out = try tool.decodeImage(input: source, accountDirectory: account.accountDirectory, output: outBase) else {
                 return false
             }
-            if Self.sniffImageMime(url: out) != nil {
+            let sniffed = Self.sniffImageMime(url: out)
+            if sniffed != nil, Self.isDecodableImageFile(out) {
                 decoded = out
             } else if let converted = convertRawHEVCToImage(out, tmpDir: tmpDir) {
                 decoded = converted
+            } else if sniffed != nil {
+                // 交给下方 isDecodableImageFile 统一校验（小文件/测试占位图仍可通过）
+                decoded = out
             } else {
                 return false
             }
@@ -307,14 +338,20 @@ public final class MediaResolver {
         }
         guard let ffmpegPath else { return nil }
         let out = tmpDir.appendingPathComponent("\(UUID().uuidString).png")
-        guard let result = try? ProcessRunner.run(
-            executable: URL(fileURLWithPath: ffmpegPath),
-            arguments: ["-y", "-f", "hevc", "-i", input.path, "-frames:v", "1", "-update", "1", out.path],
-            timeout: 120
-        ), result.succeeded, Self.sniffImageMime(url: out) != nil else {
-            return nil
+        let executable = URL(fileURLWithPath: ffmpegPath)
+        let argumentSets: [[String]] = [
+            // 先自动探测（兼容 MP4 封装的 HEVC），失败再按裸 HEVC 流尝试
+            ["-y", "-i", input.path, "-frames:v", "1", "-update", "1", out.path],
+            ["-y", "-f", "hevc", "-i", input.path, "-frames:v", "1", "-update", "1", out.path],
+        ]
+        for arguments in argumentSets {
+            try? FileManager.default.removeItem(at: out)
+            guard let result = try? ProcessRunner.run(executable: executable, arguments: arguments, timeout: 120),
+                  result.succeeded,
+                  Self.sniffImageMime(url: out) != nil else { continue }
+            return out
         }
-        return out
+        return nil
     }
 
     private func findImageFullCandidates(
@@ -337,20 +374,30 @@ public final class MediaResolver {
         // 1) hardlink.db 映射（可能有多条，全部尝试；跳过缩略图 _t.dat）
         let names = dir2NameMap()
         for row in hardlinkRows(table: "image_hardlink_info_v4", md5s: md5s) {
-            guard !row.fileName.lowercased().hasSuffix("_t.dat") else { continue }
-            if let dir1 = names[row.dir1], let dir2 = names[row.dir2] {
-                let candidate = account.msgDirectory
-                    .appendingPathComponent("attach")
-                    .appendingPathComponent(dir1)
-                    .appendingPathComponent(dir2)
-                    .appendingPathComponent("Img")
-                    .appendingPathComponent(row.fileName)
-                add(candidate)
+            let lowerName = row.fileName.lowercased()
+            // hardlink 行可能指向缩略图 `_t.dat`：反推同 stem 的完整图 `stem.dat` / `stem_h.dat`。
+            let fullNames: [String]
+            if lowerName.hasSuffix("_t.dat") {
+                let stem = String(row.fileName.dropLast(6))
+                fullNames = [stem + ".dat", stem + "_h.dat"]
+            } else {
+                fullNames = [row.fileName]
             }
-            for url in findInFileIndexes(fileName: row.fileName, createTime: createTime)
-                where !url.lastPathComponent.lowercased().hasSuffix("_t.dat")
-                && (row.fileSize <= 0 || fileSize(url) == row.fileSize) {
-                add(url)
+            for fullName in fullNames {
+                if let dir1 = names[row.dir1], let dir2 = names[row.dir2] {
+                    let candidate = account.msgDirectory
+                        .appendingPathComponent("attach")
+                        .appendingPathComponent(dir1)
+                        .appendingPathComponent(dir2)
+                        .appendingPathComponent("Img")
+                        .appendingPathComponent(fullName)
+                    add(candidate)
+                }
+                for url in findInFileIndexes(fileName: fullName, createTime: createTime)
+                    where !url.lastPathComponent.lowercased().hasSuffix("_t.dat")
+                    && (row.fileSize <= 0 || fileSize(url) == row.fileSize || fullName != row.fileName) {
+                    add(url)
+                }
             }
         }
 
@@ -368,17 +415,11 @@ public final class MediaResolver {
         // 3) 按 XML 中可能的明文大小匹配同会话 attach/Img/*.dat
         //    length（原图）、tplength、hdlength、tphdlength、hevc_mid_size 都可能对应实际 .dat 的明文大小
         guard !lengths.isEmpty else { return result }
-        let files = fullDatFiles(conversationUsername: conversationUsername)
-        var exact: [URL] = []
-        var approx: [URL] = []
-        for file in files {
-            let size = fileSize(file)
-            if lengths.contains(where: { datSizeTargets(for: $0).contains(size) }) {
-                exact.append(file)
-            } else if lengths.contains(where: { abs(size - $0) <= 128 }) {
-                approx.append(file)
-            }
-        }
+        let (exact, approx) = attachDatCandidates(
+            conversationUsername: conversationUsername,
+            lengths: lengths,
+            thumb: false
+        )
         let expectedMonth = monthKey(for: createTime)
         func fullSignature(_ url: URL) -> [Int] {
             let sibling = hasMatchingThumbSibling(url, thumbLengths: thumbLengths) ? 1 : 0
@@ -483,8 +524,16 @@ public final class MediaResolver {
 
         let names = dir2NameMap()
         for row in hardlinkRows(table: "image_hardlink_info_v4", md5s: md5s) {
-            let stem = (row.fileName as NSString).deletingPathExtension
-            let thumbName = row.fileName.lowercased().hasSuffix("_t.dat") ? row.fileName : stem + "_t.dat"
+            let lowerRow = row.fileName.lowercased()
+            let thumbName: String
+            if lowerRow.hasSuffix("_t.dat") {
+                thumbName = row.fileName
+            } else if lowerRow.hasSuffix("_h.dat") {
+                thumbName = String(row.fileName.dropLast(6)) + "_t.dat"
+            } else {
+                let stem = (row.fileName as NSString).deletingPathExtension
+                thumbName = stem + "_t.dat"
+            }
             if let dir1 = names[row.dir1], let dir2 = names[row.dir2] {
                 let candidate = account.msgDirectory
                     .appendingPathComponent("attach")
@@ -502,17 +551,11 @@ public final class MediaResolver {
             }
         }
         guard !thumbLengths.isEmpty else { return result }
-        let thumbs = thumbDatFiles(conversationUsername: conversationUsername)
-        var exact: [URL] = []
-        var approx: [URL] = []
-        for file in thumbs {
-            let size = fileSize(file)
-            if thumbLengths.contains(where: { datSizeTargets(for: $0).contains(size) }) {
-                exact.append(file)
-            } else if thumbLengths.contains(where: { abs(size - $0) <= 128 }) {
-                approx.append(file)
-            }
-        }
+        let (exact, approx) = attachDatCandidates(
+            conversationUsername: conversationUsername,
+            lengths: thumbLengths,
+            thumb: true
+        )
         let expectedMonth = monthKey(for: createTime)
         func thumbSignature(_ url: URL) -> [Int] {
             let sibling = hasMatchingFullSibling(url, fullLengths: fullLengths) ? 1 : 0
@@ -644,60 +687,78 @@ public final class MediaResolver {
         expectedImageThumbLengths(attachment).first
     }
 
-    private func thumbDatFiles(conversationUsername: String) -> [URL] {
-        var key = "thumb:all"
-        var root = account.msgDirectory.appendingPathComponent("attach", isDirectory: true)
+    /// 按索引缓存的 size→files 映射筛选会话 attach/Img 下的 .dat，避免每次遍历并 stat 整个目录。
+    /// 返回 (exact 命中 datSizeTargets 的文件, approx 仅落在 ±128 字节范围的文件)。
+    private func attachDatCandidates(
+        conversationUsername: String,
+        lengths: [Int64],
+        thumb: Bool
+    ) -> (exact: [URL], approx: [URL]) {
+        _ = fileIndex()
+        let attachRoot = account.msgDirectory.appendingPathComponent("attach", isDirectory: true).standardizedFileURL.path
+        var convRoot: String?
         if !conversationUsername.isEmpty {
             let digest = Insecure.MD5.hash(data: Data(conversationUsername.utf8)).map { String(format: "%02x", $0) }.joined()
-            let dir = root.appendingPathComponent(digest, isDirectory: true)
+            let dir = URL(fileURLWithPath: attachRoot).appendingPathComponent(digest, isDirectory: true)
             if fileManager.fileExists(atPath: dir.path) {
-                key = "thumb:\(digest)"
-                root = dir
+                convRoot = dir.standardizedFileURL.path + "/"
             }
         }
-        if let cached = attachDatFilesCache[key] { return cached }
-        var files: [URL] = []
-        if let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
-            for case let url as URL in enumerator {
-                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                let name = url.lastPathComponent.lowercased()
-                guard name.hasSuffix("_t.dat") else { continue }
-                if url.path.contains("/Img/") || url.path.lowercased().contains("/img/") {
-                    files.append(url)
+        func matches(_ url: URL) -> Bool {
+            let lower = url.lastPathComponent.lowercased()
+            let path = url.standardizedFileURL.path
+            guard path.lowercased().contains("/img/") else { return false }
+            guard path.hasPrefix(attachRoot + "/") else { return false }
+            if let convRoot, !path.hasPrefix(convRoot) { return false }
+            if thumb {
+                return lower.hasSuffix("_t.dat")
+            } else {
+                return lower.hasSuffix(".dat") && !lower.hasSuffix("_t.dat")
+            }
+        }
+        var exactSizes = Set<Int64>()
+        for len in lengths {
+            for target in datSizeTargets(for: len) where target > 0 {
+                exactSizes.insert(target)
+            }
+        }
+        var approxSizes = Set<Int64>()
+        for len in lengths {
+            let lo = max(0, len - 128)
+            let hi = len + 128
+            for size in sizesInRange(lo...hi) where !exactSizes.contains(size) {
+                approxSizes.insert(size)
+            }
+        }
+        func collect(_ sizes: Set<Int64>) -> [URL] {
+            var urls: [URL] = []
+            for size in sizes {
+                guard let candidates = filesBySize[size] else { continue }
+                for url in candidates where matches(url) {
+                    urls.append(url)
                 }
             }
+            return urls.sorted { $0.path < $1.path }
         }
-        files.sort { $0.path < $1.path }
-        attachDatFilesCache[key] = files
-        return files
+        return (collect(exactSizes), collect(approxSizes))
     }
 
-    private func fullDatFiles(conversationUsername: String) -> [URL] {
-        var key = "all"
-        var root = account.msgDirectory.appendingPathComponent("attach", isDirectory: true)
-        if !conversationUsername.isEmpty {
-            let digest = Insecure.MD5.hash(data: Data(conversationUsername.utf8)).map { String(format: "%02x", $0) }.joined()
-            let dir = root.appendingPathComponent(digest, isDirectory: true)
-            if fileManager.fileExists(atPath: dir.path) {
-                key = digest
-                root = dir
-            }
+    private func sizesInRange(_ range: ClosedRange<Int64>) -> [Int64] {
+        guard !sortedFileSizes.isEmpty, range.lowerBound <= range.upperBound else { return [] }
+        // 二分找到第一个 >= lowerBound 的位置
+        var lo = 0
+        var hi = sortedFileSizes.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sortedFileSizes[mid] < range.lowerBound { lo = mid + 1 } else { hi = mid }
         }
-        if let cached = attachDatFilesCache[key] { return cached }
-        var files: [URL] = []
-        if let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
-            for case let url as URL in enumerator {
-                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                let name = url.lastPathComponent.lowercased()
-                guard name.hasSuffix(".dat"), !name.hasSuffix("_t.dat") else { continue }
-                if url.path.contains("/Img/") || url.path.lowercased().contains("/img/") {
-                    files.append(url)
-                }
-            }
+        var result: [Int64] = []
+        var idx = lo
+        while idx < sortedFileSizes.count, sortedFileSizes[idx] <= range.upperBound {
+            result.append(sortedFileSizes[idx])
+            idx += 1
         }
-        files.sort { $0.path < $1.path }
-        attachDatFilesCache[key] = files
-        return files
+        return result
     }
 
     private func pickBestByTime(_ urls: [URL], createTime: Int64) -> URL? {
@@ -714,12 +775,23 @@ public final class MediaResolver {
         }.first
     }
 
+    private func fileMeta(_ url: URL) -> (size: Int64, mtime: Int64) {
+        let key = url.standardizedFileURL.path
+        if let cached = fileMetaCache[key] { return cached }
+        let attrs = try? fileManager.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs?[.modificationDate] as? Date).map { Int64($0.timeIntervalSince1970) } ?? 0
+        let meta = (size, mtime)
+        fileMetaCache[key] = meta
+        return meta
+    }
+
     private func fileSize(_ url: URL) -> Int64 {
-        ((try? fileManager.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        fileMeta(url).size
     }
 
     private func modificationTime(_ url: URL) -> Int64 {
-        ((try? fileManager.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date).map { Int64($0.timeIntervalSince1970) } ?? 0
+        fileMeta(url).mtime
     }
 
     private func hardlinkDatabase() -> SQLiteDatabase? {
@@ -762,13 +834,28 @@ public final class MediaResolver {
             expectedThumbLength: expectedThumbLength,
             createTime: message.createTime
         )
+        let existingValid: Bool = {
+            guard attachment.status == "present", let rel = attachment.storedRelPath, !rel.isEmpty else { return false }
+            let url = media.url(for: rel)
+            return fileManager.fileExists(atPath: url.path) && Self.isDecodableVideoFile(url)
+        }()
         var chosenSource: URL?
         var chosenThumb: URL?
         for candidate in candidates {
             if !Self.isDecodableVideoFile(candidate.url) { continue }
+            let sourceRel = relativeToAccount(candidate.url)
+            // 已归档且就是同一源文件、同一大小：无需整文件重新复制/哈希
+            if existingValid,
+               attachment.sourceRelPath == sourceRel,
+               let rel = attachment.storedRelPath,
+               fileSize(media.url(for: rel)) == fileSize(candidate.url) {
+                chosenSource = candidate.url
+                chosenThumb = candidate.thumb
+                break
+            }
             do {
                 let stored = try media.storeFile(at: candidate.url)
-                attachment.sourceRelPath = relativeToAccount(candidate.url)
+                attachment.sourceRelPath = sourceRel
                 attachment.sha256 = stored.sha256
                 attachment.storedRelPath = stored.relativePath
                 attachment.size = stored.size
@@ -782,22 +869,34 @@ public final class MediaResolver {
             }
         }
         guard let source = chosenSource else {
+            if existingValid {
+                // 源文件已不可用但 CAS 中仍有有效视频：保留 present，不能降级为 missing。
+                attachment.status = "present"
+                return
+            }
             attachment.status = "missing"
+            attachment.sha256 = nil
+            attachment.storedRelPath = nil
             return
         }
-        if let thumb = chosenThumb ?? findVideoThumbFile(
+        var thumbURL = chosenThumb ?? findVideoThumbFile(
             videoURL: source,
             md5s: md5s,
             expectedThumbLength: expectedThumbLength,
             createTime: message.createTime
-        ), let thumbStored = try? media.storeFile(at: thumb) {
+        )
+        if let candidateThumb = thumbURL, !Self.isUsableVideoThumb(candidateThumb) {
+            thumbURL = nil
+        }
+        if let thumb = thumbURL, let thumbStored = try? media.storeFile(at: thumb) {
             var thumbAttachment = Attachment(
                 role: "thumb", kind: "image", sha256: thumbStored.sha256,
                 storedRelPath: thumbStored.relativePath, size: thumbStored.size,
-                mime: Self.mimeType(for: thumb.pathExtension.lowercased(), defaultKind: "image"),
+                mime: Self.sniffImageMime(url: thumb) ?? Self.mimeType(for: thumb.pathExtension.lowercased(), defaultKind: "image"),
                 originalName: thumb.lastPathComponent,
                 sourceRelPath: relativeToAccount(thumb),
-                status: "present"
+                status: "present",
+                extraJSON: "{\"parent\":\"video\"}"
             )
             if let dims = Self.imageDimensions(at: thumb) {
                 thumbAttachment.width = dims.width
@@ -807,31 +906,25 @@ public final class MediaResolver {
         }
     }
 
+    /// 视频缩略图必须是可解码图片（>1KB 需完整可解析），避免把损坏/占位 jpg 当成功。
+    private static func isUsableVideoThumb(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path) && isDecodableImageFile(url)
+    }
+
     private func videoFiles() -> [URL] {
         if let videoFilesCache { return videoFilesCache }
-        var files: [URL] = []
-        let root = account.msgDirectory.appendingPathComponent("video", isDirectory: true)
-        if let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
-            for case let url as URL in enumerator {
-                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                if url.pathExtension.lowercased() == "mp4" { files.append(url) }
-            }
-        }
-        files.sort { $0.path < $1.path }
+        _ = fileIndex()
+        let root = account.msgDirectory.appendingPathComponent("video", isDirectory: true).standardizedFileURL.path + "/"
+        let files = allIndexedFiles.filter {
+            $0.standardizedFileURL.path.hasPrefix(root) && $0.pathExtension.lowercased() == "mp4"
+        }.sorted { $0.path < $1.path }
         videoFilesCache = files
         return files
     }
 
     private func allVideoCandidates() -> [URL] {
         _ = fileIndex()
-        var result: [URL] = []
-        var seen = Set<String>()
-        for url in videoFiles() + allIndexedFiles where url.pathExtension.lowercased() == "mp4" {
-            let key = url.standardizedFileURL.path
-            if seen.insert(key).inserted { result.append(url) }
-        }
-        result.sort { $0.path < $1.path }
-        return result
+        return allIndexedFiles.filter { $0.pathExtension.lowercased() == "mp4" }.sorted { $0.path < $1.path }
     }
 
     private func videoStem(forThumb thumb: URL) -> String {
@@ -860,13 +953,26 @@ public final class MediaResolver {
     private func videoThumbCandidates(matchingLength expectedLength: Int64, createTime: Int64) -> [URL] {
         guard expectedLength > 0 else { return [] }
         _ = fileIndex()
-        let thumbs = allIndexedFiles.filter { url in
+        func matches(_ url: URL) -> Bool {
             let lower = url.lastPathComponent.lowercased()
             guard lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") else { return false }
             return url.path.contains("/video/") || lower.hasSuffix("_thumb.jpg") || lower.hasSuffix("_thumb.jpeg")
         }
-        let exact = thumbs.filter { fileSize($0) == expectedLength }
-        let candidates = exact.isEmpty ? thumbs.filter { abs(fileSize($0) - expectedLength) <= 64 } : exact
+        var exact: [URL] = []
+        if let exactFiles = filesBySize[expectedLength] {
+            exact = exactFiles.filter(matches)
+        }
+        var candidates = exact
+        if candidates.isEmpty {
+            let lo = max(0, expectedLength - 64)
+            let hi = expectedLength + 64
+            var approx: [URL] = []
+            for size in sizesInRange(lo...hi) {
+                guard let files = filesBySize[size] else { continue }
+                approx.append(contentsOf: files.filter(matches))
+            }
+            candidates = approx
+        }
         let expectedMonth = monthKey(for: createTime)
         return candidates.sorted { a, b in
             let ma = monthRank(a, expectedMonth: expectedMonth)
@@ -888,6 +994,7 @@ public final class MediaResolver {
         _ = fileIndex()
         let expectedMonth = monthKey(for: createTime)
         let lengths = expectedLengths.filter { $0 > 0 }
+        let maxExpectedLength = lengths.max() ?? 0
 
         struct CandidateInfo {
             var url: URL
@@ -903,9 +1010,18 @@ public final class MediaResolver {
             let size = fileSize(url)
             return lengths.map { abs(size - $0) }.min() ?? 0
         }
+        func isSizePlausible(_ url: URL) -> Bool {
+            guard !lengths.isEmpty else { return true }
+            // 完整视频大小应在期望值附近；分片/未下完的视频允许小于最大期望大小，但拒绝明显更大的无关文件。
+            let size = fileSize(url)
+            if lengths.contains(where: { size == $0 || size == $0 + 31 || size == $0 - 31 }) { return true }
+            return size <= maxExpectedLength
+        }
 
-        func add(_ url: URL, thumb: URL? = nil, baseScore: Int) {
+        // 分数分层：硬链接/哈希强匹配 > 缩略图推导 > 大小精确/近似；缩略图配对只做 +20 佐证。
+        func add(_ url: URL, thumb: URL? = nil, baseScore: Int, checkSize: Bool = false) {
             guard fileManager.fileExists(atPath: url.path), fileSize(url) > 0 else { return }
+            if checkSize, !isSizePlausible(url) { return }
             let key = url.standardizedFileURL.path
             var score = baseScore + monthRank(url, expectedMonth: expectedMonth) * 10
             var matchedThumb = thumb
@@ -913,20 +1029,25 @@ public final class MediaResolver {
                let sibling = videoSiblingThumb(forVideo: url),
                videoThumbMatchesLength(sibling, expectedThumbLength) {
                 matchedThumb = sibling
-                score += 100
+            }
+            if let t = matchedThumb, Self.isUsableVideoThumb(t) {
+                matchedThumb = t
+                score += 20
+            } else {
+                matchedThumb = nil
             }
             let diff = nearestDiff(url)
-            let strong = baseScore >= 90
+            let strong = baseScore >= 900
             if var existing = infos[key] {
-                if score > existing.score || (score == existing.score && existing.thumb == nil && matchedThumb != nil) {
-                    existing.score = max(existing.score, score)
-                    existing.thumb = existing.thumb ?? matchedThumb
-                    existing.strong = existing.strong || strong
-                    infos[key] = existing
-                } else {
-                    existing.strong = existing.strong || strong
-                    infos[key] = existing
+                if score > existing.score {
+                    existing.score = score
+                    existing.diff = diff
+                    existing.thumb = matchedThumb ?? existing.thumb
+                } else if existing.thumb == nil, let t = matchedThumb {
+                    existing.thumb = t
                 }
+                existing.strong = existing.strong || strong
+                infos[key] = existing
             } else {
                 infos[key] = CandidateInfo(url: url, thumb: matchedThumb, score: score, diff: diff, strong: strong)
             }
@@ -941,28 +1062,29 @@ public final class MediaResolver {
                     .appendingPathComponent(dir2)
                     .appendingPathComponent(row.fileName)
                 if row.fileSize <= 0 || fileSize(candidate) == row.fileSize {
-                    add(candidate, baseScore: 130)
+                    add(candidate, baseScore: 1000)
                 }
             }
             for url in findInFileIndexes(fileName: row.fileName, createTime: createTime) {
                 if row.fileSize <= 0 || fileSize(url) == row.fileSize {
-                    add(url, baseScore: 120)
+                    add(url, baseScore: 950)
                 }
             }
         }
 
-        // 1) 最可靠：通过视频缩略图大小（cdnthumblength）反查同名前缀视频
+        // 1) 通过视频缩略图大小（cdnthumblength）反查同名前缀视频
         if let thumbLength = expectedThumbLength, thumbLength > 0 {
-            for thumb in videoThumbCandidates(matchingLength: thumbLength, createTime: createTime) {
+            for thumb in videoThumbCandidates(matchingLength: thumbLength, createTime: createTime)
+                where Self.isUsableVideoThumb(thumb) {
                 let stem = videoStem(forThumb: thumb)
                 let dir = thumb.deletingLastPathComponent()
                 for suffix in [".mp4", "_raw.mp4"] {
                     let direct = dir.appendingPathComponent(stem + suffix)
                     if fileManager.fileExists(atPath: direct.path) {
-                        add(direct, thumb: thumb, baseScore: 120)
+                        add(direct, thumb: thumb, baseScore: 600, checkSize: true)
                     }
                     for url in findInFileIndexes(fileName: stem + suffix, createTime: createTime) {
-                        add(url, thumb: thumb, baseScore: 100)
+                        add(url, thumb: thumb, baseScore: 550, checkSize: true)
                     }
                 }
             }
@@ -972,7 +1094,7 @@ public final class MediaResolver {
         for md5 in md5s {
             for name in ["\(md5).mp4", "\(md5)_raw.mp4"] {
                 for url in findInFileIndexes(fileName: name, createTime: createTime) {
-                    add(url, baseScore: 90)
+                    add(url, baseScore: 900)
                 }
             }
         }
@@ -991,10 +1113,10 @@ public final class MediaResolver {
         func hasAmbiguousTop(_ sorted: [CandidateInfo]) -> Bool {
             guard sorted.count >= 2 else { return false }
             let a = sorted[0], b = sorted[1]
-            guard a.score == b.score, a.diff == b.diff, (a.thumb != nil) == (b.thumb != nil) else { return false }
-            // 缩略图配对打平、或纯大小匹配打平：不猜；hardlink/md5 强匹配打平通常同一内容，允许
-            if a.thumb != nil { return true }
-            return !(a.strong && b.strong)
+            guard a.score == b.score, a.diff == b.diff else { return false }
+            // 两个硬链接/哈希强匹配（可能同一内容的多个候选）允许依次尝试
+            if a.strong && b.strong { return false }
+            return true
         }
         guard !lengths.isEmpty else {
             let sorted = sortedCandidates()
@@ -1015,7 +1137,7 @@ public final class MediaResolver {
         }
         for url in exact {
             let isRaw = url.lastPathComponent.lowercased().hasSuffix("_raw.mp4")
-            add(url, baseScore: isRaw ? 30 : 40)
+            add(url, baseScore: isRaw ? 80 : 100)
         }
         if exact.isEmpty {
             let rankedApprox = approx.sorted { a, b in
@@ -1029,12 +1151,12 @@ public final class MediaResolver {
             }
             let corroborated = rankedApprox.filter { url in
                 guard let expectedThumbLength, let sibling = videoSiblingThumb(forVideo: url) else { return false }
-                return videoThumbMatchesLength(sibling, expectedThumbLength)
+                return videoThumbMatchesLength(sibling, expectedThumbLength) && Self.isUsableVideoThumb(sibling)
             }
             if !corroborated.isEmpty {
-                for url in corroborated { add(url, baseScore: 20) }
+                for url in corroborated { add(url, baseScore: 60) }
             } else if rankedApprox.count == 1 {
-                add(rankedApprox[0], baseScore: 10)
+                add(rankedApprox[0], baseScore: 40)
             }
         }
 
@@ -1048,15 +1170,18 @@ public final class MediaResolver {
         let stem = videoURL.deletingPathExtension().lastPathComponent
         for name in ["\(stem)_thumb.jpg", "\(stem).jpg", "\(stem)_thumb.jpeg", "\(stem).jpeg"] {
             let candidate = dir.appendingPathComponent(name)
-            if fileManager.fileExists(atPath: candidate.path) { return candidate }
+            if fileManager.fileExists(atPath: candidate.path), Self.isUsableVideoThumb(candidate) { return candidate }
         }
         for md5 in md5s {
             for name in ["\(md5).jpg", "\(md5)_thumb.jpg", "\(md5).jpeg", "\(md5)_thumb.jpeg"] {
-                if let found = findInFileIndex(fileName: name, createTime: createTime) { return found }
+                if let found = findInFileIndex(fileName: name, createTime: createTime), Self.isUsableVideoThumb(found) {
+                    return found
+                }
             }
         }
         guard let expectedThumbLength, expectedThumbLength > 0 else { return nil }
         let candidates = videoThumbCandidates(matchingLength: expectedThumbLength, createTime: createTime)
+            .filter { Self.isUsableVideoThumb($0) }
         // 同目录唯一匹配优先；否则仅在同月唯一匹配时采用，避免把别的视频缩略图配错
         let sameDir = candidates.filter { $0.deletingLastPathComponent().path == dir.path }
         if sameDir.count == 1 { return sameDir[0] }
@@ -1102,25 +1227,67 @@ public final class MediaResolver {
         return nil
     }
 
-    private func findVoiceServerID(mediaDBs: [URL], message: SourceMessageRow) -> String? {
-        for url in mediaDBs {
+    private func voiceDatabases() -> [(url: URL, db: SQLiteDatabase, nameMap: [String: Int64])] {
+        if let cached = voiceDatabaseCache { return cached }
+        let mediaDir = sourceRoot.appendingPathComponent("message", isDirectory: true)
+        let files = ((try? fileManager.contentsOfDirectory(at: mediaDir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("media_") && $0.pathExtension == "db" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var result: [(url: URL, db: SQLiteDatabase, nameMap: [String: Int64])] = []
+        for url in files {
             guard let db = try? SQLiteDatabase(path: url, readOnly: true, create: false) else { continue }
-            defer { db.close() }
-            guard (try? db.tableExists("VoiceInfo")) == true else { continue }
-            if let row = try? db.queryOne(
-                "SELECT svr_id FROM VoiceInfo WHERE local_id = ? AND create_time = ? LIMIT 1",
-                [.integer(message.localID), .integer(message.createTime)]
-            ) {
-                let id = row.int64(0)
-                if id != 0 { return String(id) }
+            var map: [String: Int64] = [:]
+            if (try? db.tableExists("Name2Id")) == true,
+               let rows = try? db.query("SELECT rowid, user_name FROM Name2Id") {
+                for row in rows {
+                    let name = row.stringValue(1)
+                    if !name.isEmpty { map[name] = row.int64(0) }
+                }
             }
-            // 仅当 create_time 唯一命中时才回退，避免同一秒多条语音时配错 svr_id
-            if let rows = try? db.query(
-                "SELECT DISTINCT svr_id FROM VoiceInfo WHERE create_time = ? LIMIT 2",
-                [.integer(message.createTime)]
-            ), rows.count == 1 {
+            result.append((url, db, map))
+        }
+        voiceDatabaseCache = result
+        return result
+    }
+
+    private func findVoiceServerID(
+        mediaDBs: [(url: URL, db: SQLiteDatabase, nameMap: [String: Int64])],
+        message: SourceMessageRow
+    ) -> String? {
+        for entry in mediaDBs {
+            let db = entry.db
+            guard (try? db.tableExists("VoiceInfo")) == true else { continue }
+            /// 只有 DISTINCT svr_id 唯一时才采用，避免同一秒多条语音/多个会话配错。
+            func uniqueServerID(_ whereClause: String, _ params: [SQLiteValue]) -> String? {
+                let rows = try? db.query(
+                    "SELECT DISTINCT svr_id FROM VoiceInfo WHERE \(whereClause) AND svr_id <> 0 LIMIT 2",
+                    params
+                )
+                guard let rows, rows.count == 1 else { return nil }
                 let id = rows[0].int64(0)
-                if id != 0 { return String(id) }
+                return id != 0 ? String(id) : nil
+            }
+            let chatNameID = message.conversationUsername.isEmpty ? nil : entry.nameMap[message.conversationUsername]
+            if let chatNameID {
+                // 优先同会话 + local_id + create_time；回退同会话 create_time 唯一
+                if let id = uniqueServerID(
+                    "chat_name_id = ? AND local_id = ? AND create_time = ?",
+                    [.integer(chatNameID), .integer(message.localID), .integer(message.createTime)]
+                ) { return id }
+                if let id = uniqueServerID(
+                    "chat_name_id = ? AND create_time = ?",
+                    [.integer(chatNameID), .integer(message.createTime)]
+                ) { return id }
+            } else {
+                // 旧库/测试库缺少 Name2Id 时：仅在整库唯一时采用，避免跨会话误配
+                if let id = uniqueServerID(
+                    "local_id = ? AND create_time = ?",
+                    [.integer(message.localID), .integer(message.createTime)]
+                ) { return id }
+                if let id = uniqueServerID(
+                    "create_time = ?",
+                    [.integer(message.createTime)]
+                ) { return id }
             }
         }
         return nil
@@ -1130,15 +1297,13 @@ public final class MediaResolver {
 
     private func resolveVoice(_ attachment: inout Attachment, serverID: String, message: SourceMessageRow, media: MediaStore, tmpDir: URL) throws {
         guard let tool = wxCli else {
-            attachment.status = "missing"
+            markMissing(&attachment)
             return
         }
         let mediaDir = sourceRoot.appendingPathComponent("message", isDirectory: true)
-        let mediaDBs = ((try? fileManager.contentsOfDirectory(at: mediaDir, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.lastPathComponent.hasPrefix("media_") && $0.pathExtension == "db" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let mediaDBs = voiceDatabases()
         guard !mediaDBs.isEmpty else {
-            attachment.status = "missing"
+            markMissing(&attachment)
             return
         }
         let out = tmpDir.appendingPathComponent("\(UUID().uuidString).mp3")
@@ -1148,23 +1313,38 @@ public final class MediaResolver {
             extracted = try tool.extractVoice(mediaDir: mediaDir, serverID: serverID, output: out)
         }
         if !extracted {
-            // 回退：按消息 local_id / create_time 从 media_*.db 的 VoiceInfo 查询 svr_id
+            // 回退：按会话 + local_id / create_time 从 media_*.db 的 VoiceInfo 查询 svr_id
             if let resolvedID = findVoiceServerID(mediaDBs: mediaDBs, message: message), resolvedID != serverID {
                 effectiveServerID = resolvedID
                 extracted = try tool.extractVoice(mediaDir: mediaDir, serverID: resolvedID, output: out)
             }
         }
         guard extracted, fileSize(out) > 0 else {
-            attachment.status = "missing"
+            markMissing(&attachment)
             return
         }
-        let stored = try media.storeFile(at: out)
+        let mime = Self.sniffAudioMime(url: out) ?? "audio/mpeg"
+        let ext = mime == "audio/wav" ? "wav" : (mime == "audio/flac" ? "flac" : "mp3")
+        let stored = try media.storeFile(at: out, ext: ext)
         attachment.sha256 = stored.sha256
         attachment.storedRelPath = stored.relativePath
         attachment.size = stored.size
-        attachment.mime = "audio/mpeg"
+        attachment.mime = mime
         attachment.status = "present"
         attachment.sourceRelPath = "voice:\(effectiveServerID)"
+    }
+
+    private static func sniffAudioMime(url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let data = (try? handle.read(upToCount: 16)) ?? Data()
+        let b = [UInt8](data)
+        if b.count >= 12, b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46,
+           b[8] == 0x57, b[9] == 0x41, b[10] == 0x56, b[11] == 0x45 { return "audio/wav" }
+        if b.count >= 3, b[0] == 0x49, b[1] == 0x44, b[2] == 0x33 { return "audio/mpeg" }
+        if b.count >= 2, b[0] == 0xFF, (b[1] & 0xE0) == 0xE0 { return "audio/mpeg" }
+        if b.count >= 4, b[0] == 0x66, b[1] == 0x4C, b[2] == 0x61, b[3] == 0x43 { return "audio/flac" }
+        return nil
     }
 
     // MARK: - File / sticker
@@ -1210,7 +1390,7 @@ public final class MediaResolver {
             add(source)
         }
         guard let source = ordered.first else {
-            attachment.status = "missing"
+            markMissing(&attachment)
             return
         }
         attachment.sourceRelPath = relativeToAccount(source)
@@ -1225,7 +1405,7 @@ public final class MediaResolver {
     private func resolveSticker(_ attachment: inout Attachment, message: SourceMessageRow, media: MediaStore) throws {
         let md5s = md5Candidates(from: attachment)
         guard !md5s.isEmpty else {
-            attachment.status = "missing"
+            markMissing(&attachment)
             return
         }
         var candidates: [URL] = []
@@ -1244,7 +1424,7 @@ public final class MediaResolver {
         }
         // 只接受真正的图片文件，避免把同名 md5 的 .dat 等媒体文件当成表情
         guard let source = candidates.first(where: { Self.isDecodableImageFile($0) }) else {
-            attachment.status = "missing"
+            markMissing(&attachment)
             return
         }
         attachment.sourceRelPath = relativeToAccount(source)
@@ -1329,34 +1509,78 @@ public final class MediaResolver {
         if let fileNameIndexCache { return fileNameIndexCache }
         var index: [String: [URL]] = [:]
         var files: [URL] = []
+        var sizes: [Int64: [URL]] = [:]
         let msgDir = account.msgDirectory
         guard fileManager.fileExists(atPath: msgDir.path),
               let enumerator = fileManager.enumerator(
                   at: msgDir,
-                  includingPropertiesForKeys: [.isRegularFileKey],
+                  includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
                   options: [.skipsHiddenFiles]
               ) else {
             fileNameIndexCache = index
             return index
         }
         for case let url as URL in enumerator {
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  values.isRegularFile == true else { continue }
             files.append(url)
+            let size = Int64(values.fileSize ?? 0)
+            let mtime = Int64((values.contentModificationDate ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
+            fileMetaCache[url.standardizedFileURL.path] = (size, mtime)
+            sizes[size, default: []].append(url)
         }
         files.sort { $0.path < $1.path }
         for url in files {
             let lower = url.lastPathComponent.lowercased()
-            if index[lower]?.contains(url) != true {
-                index[lower, default: []].append(url)
-            }
+            index[lower, default: []].append(url)
             let stem = url.deletingPathExtension().lastPathComponent.lowercased()
             if stem != lower, index[stem]?.contains(url) != true {
                 index[stem, default: []].append(url)
             }
         }
+        for key in sizes.keys {
+            sizes[key]?.sort { $0.path < $1.path }
+        }
         fileNameIndexCache = index
         allIndexedFiles = files
+        filesBySize = sizes
+        sortedFileSizes = sizes.keys.sorted()
+        filePoolIndex = nil
+        fallbackPoolIndex = nil
         return index
+    }
+
+    private func makeFilePoolIndex(_ pool: [URL]) -> FilePoolIndex {
+        var byName: [String: [URL]] = [:]
+        var bySizeExt: [String: [URL]] = [:]
+        var bySize: [Int64: [URL]] = [:]
+        for url in pool {
+            let lowerName = url.lastPathComponent.lowercased()
+            let lowerExt = url.pathExtension.lowercased()
+            let size = fileSize(url)
+            byName[lowerName, default: []].append(url)
+            bySizeExt["\(size)|\(lowerExt)", default: []].append(url)
+            bySize[size, default: []].append(url)
+        }
+        return FilePoolIndex(all: pool, byName: byName, bySizeExt: bySizeExt, bySize: bySize)
+    }
+
+    private func filePoolURL() -> FilePoolIndex {
+        _ = fileIndex()
+        if let filePoolIndex { return filePoolIndex }
+        let pool = allIndexedFiles.filter { isFileDirectoryURL($0) }
+        let built = makeFilePoolIndex(pool)
+        filePoolIndex = built
+        return built
+    }
+
+    private func fallbackPoolURL() -> FilePoolIndex {
+        _ = fileIndex()
+        if let fallbackPoolIndex { return fallbackPoolIndex }
+        let pool = allIndexedFiles.filter { !isMediaDirectoryURL($0) }
+        let built = makeFilePoolIndex(pool)
+        fallbackPoolIndex = built
+        return built
     }
 
     private func isFileDirectoryURL(_ url: URL) -> Bool {
@@ -1373,20 +1597,19 @@ public final class MediaResolver {
 
     /// 按原始文件名 + 大小匹配文件；处理微信重复下载产生的 "name(1).ext" 重名文件。
     private func findFileForAttachment(name: String, size: Int64, createTime: Int64) -> URL? {
-        _ = fileIndex()
         guard !name.isEmpty || size > 0 else { return nil }
-        let filePool = allIndexedFiles.filter { isFileDirectoryURL($0) }
-        if !filePool.isEmpty, let found = findFileForAttachment(name: name, size: size, createTime: createTime, pool: filePool) {
+        let filePool = filePoolURL()
+        if !filePool.all.isEmpty, let found = findFileForAttachment(name: name, size: size, createTime: createTime, index: filePool) {
             return found
         }
-        let fallbackPool = allIndexedFiles.filter { !isMediaDirectoryURL($0) }
-        if fallbackPool.count != filePool.count {
-            return findFileForAttachment(name: name, size: size, createTime: createTime, pool: fallbackPool)
+        let fallbackPool = fallbackPoolURL()
+        if fallbackPool.all.count != filePool.all.count {
+            return findFileForAttachment(name: name, size: size, createTime: createTime, index: fallbackPool)
         }
         return nil
     }
 
-    private func findFileForAttachment(name: String, size: Int64, createTime: Int64, pool: [URL]) -> URL? {
+    private func findFileForAttachment(name: String, size: Int64, createTime: Int64, index: FilePoolIndex) -> URL? {
         let expectedMonth = monthKey(for: createTime)
         func sortPool(_ urls: [URL]) -> [URL] {
             urls.sorted { a, b in
@@ -1405,13 +1628,13 @@ public final class MediaResolver {
         let ext = ns.pathExtension.lowercased()
         let prefix = String(stem.prefix(max(6, min(stem.count, 16))))
 
-        func sameExtension(_ url: URL) -> Bool {
-            if ext.isEmpty { return true }
-            return url.pathExtension.lowercased() == ext
+        func candidatesMatchingSizeExt() -> [URL] {
+            if ext.isEmpty { return index.bySize[size] ?? [] }
+            return index.bySizeExt["\(size)|\(ext)"] ?? []
         }
 
         if !name.isEmpty {
-            let exactMatches = pool.filter { $0.lastPathComponent.lowercased() == name.lowercased() }
+            let exactMatches = index.byName[name.lowercased()] ?? []
             if !exactMatches.isEmpty {
                 if size > 0 {
                     let sized = exactMatches.filter { fileSize($0) == size }
@@ -1424,8 +1647,9 @@ public final class MediaResolver {
 
         // 1) 重名副本（name(1).ext / name (1).ext / name_1.ext / name-1.ext）且大小匹配
         if size > 0, !stem.isEmpty {
-            let dupMatches = pool.filter { url in
-                guard sameExtension(url), fileSize(url) == size else { return false }
+            let same = candidatesMatchingSizeExt()
+            let dupMatches = same.filter { url in
+                guard fileSize(url) == size else { return false }
                 let fname = url.lastPathComponent
                 let fstem = (fname as NSString).deletingPathExtension.lowercased()
                 return fstem == stem || isDuplicateSuffixName(fstem, stem: stem)
@@ -1434,26 +1658,27 @@ public final class MediaResolver {
         }
         // 2) 文件名不匹配时：同扩展名 + 同大小 + 名称前缀相似（部分微信文件被重命名/截断）
         if size > 0 {
+            let same = candidatesMatchingSizeExt()
             if stem.count >= 4, !prefix.isEmpty {
-                let prefixMatches = pool.filter { url in
-                    guard sameExtension(url), fileSize(url) == size else { return false }
+                let prefixMatches = same.filter { url in
+                    guard fileSize(url) == size else { return false }
                     let lower = url.lastPathComponent.lowercased()
                     return lower.hasPrefix(prefix) || lower.contains(prefix)
                 }
                 if let best = sortPool(prefixMatches).first { return best }
             }
             // 3) 大小兜底：仅在唯一候选或同月唯一候选时采用，避免同大小文件配错
-            let sizeMatches = pool.filter { sameExtension($0) && fileSize($0) == size }
+            let sizeMatches = same.filter { fileSize($0) == size }
             if sizeMatches.count == 1 { return sizeMatches[0] }
             if sizeMatches.count > 1 {
                 let sameMonth = sizeMatches.filter { monthRank($0, expectedMonth: expectedMonth) > 0 }
                 if sameMonth.count == 1 { return sameMonth[0] }
             }
         }
-        // 4) 无大小信息时按原文件名/副本名匹配
-        if !stem.isEmpty {
-            let nameMatches = pool.filter { url in
-                guard sameExtension(url) else { return false }
+        // 4) 仅在无大小信息时按原文件名/副本名匹配；有大小却对不上时宁可缺失也不能配到旧版本同名文件
+        if size <= 0, !stem.isEmpty {
+            let nameMatches = index.all.filter { url in
+                if !ext.isEmpty, url.pathExtension.lowercased() != ext { return false }
                 let fstem = (url.lastPathComponent as NSString).deletingPathExtension.lowercased()
                 return fstem == stem || isDuplicateSuffixName(fstem, stem: stem)
             }
@@ -1517,12 +1742,17 @@ public final class MediaResolver {
         }
     }
 
-    /// 图片魔数有效；大于 1KB 时进一步要求 ImageIO 能解析出尺寸，避免损坏 JPEG 头被当作有效图片。
+    /// 图片魔数有效；大于 1KB 时进一步要求 ImageIO 能解析出尺寸且数据完整，避免损坏/截断图片被当作有效图片。
     public static func isDecodableImageFile(_ url: URL) -> Bool {
         guard sniffImageMime(url: url) != nil else { return false }
         let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
         if size > 1024 {
-            return imageDimensions(at: url) != nil
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return false }
+            guard CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return false }
+            guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return false }
+            let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            return w > 0 && h > 0
         }
         return true
     }
@@ -1541,7 +1771,14 @@ public final class MediaResolver {
         if b.count >= 6 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 { return "image/gif" }
         if b.count >= 12, b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46,
            b[8] == 0x57, b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 { return "image/webp" }
-        if b.count >= 8, b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 { return "image/heic" }
+        if b.count >= 12, b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 {
+            let brandBytes = Data(b[8..<12])
+            let brand = String(data: brandBytes, encoding: .ascii)?.lowercased() ?? ""
+            if ["heic", "heix", "hevc", "hevx", "mif1", "msf1"].contains(brand) { return "image/heic" }
+            if ["avif", "avis"].contains(brand) { return "image/avif" }
+            // 其它 ISO BMFF（如 MP4/HEVC 视频）不是图片。
+            return nil
+        }
         if b.starts(with: [0x42, 0x4D]) { return "image/bmp" }
         return nil
     }

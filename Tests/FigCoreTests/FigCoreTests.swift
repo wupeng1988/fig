@@ -463,3 +463,91 @@ private func makeTempDir(_ name: String = "fig-test") throws -> URL {
     #expect(config.bool(for: SettingsKey.onboardingCompleted, default: false))
     config.db.close()
 }
+
+@Test func casRecoveryDoesNotMisattributeReferencedOrMD5ClaimedFiles() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    func md5Hex(_ data: Data) -> String {
+        Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    // 两个缺失候选同 size+ext：A 有正确 md5，B 无 md5 -> 只应恢复 A
+    let dataA = Data(repeating: 0x41, count: 1024)
+    let storedA = try store.media.storeData(dataA, ext: "txt")
+    // 另一个已 present 的附件引用的文件：无 md5 的缺失候选不能借用它
+    let dataP = Data(repeating: 0x50, count: 4096)
+    let storedP = try store.media.storeData(dataP, ext: "bin")
+    let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: 1, serverID: "1", sortSeq: 1000, createTime: 1000, rawType: 49, contentHash: "h1")
+    let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+    let presentAtt = Attachment(kind: "file", sha256: storedP.sha256, storedRelPath: storedP.relativePath, size: storedP.size, originalName: "present.bin", status: "present")
+    let attA = Attachment(kind: "file", size: Int64(dataA.count), originalName: "a.txt", status: "missing", extraJSON: "{\"md5\":\"\(md5Hex(dataA))\"}")
+    let attB = Attachment(kind: "file", size: Int64(dataA.count), originalName: "b.txt", status: "missing", extraJSON: "{}")
+    let attC = Attachment(kind: "file", size: Int64(dataP.count), originalName: "c.bin", status: "missing", extraJSON: "{}")
+    _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "file", typeBase: 49, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [presentAtt, attA, attB, attC]))
+    let recovered = try store.recoverFileAndVideoAttachmentsFromCAS()
+    #expect(recovered == 1)
+    let rows = try store.attachments(messageID: 1)
+    let a = try #require(rows.first(where: { $0.originalName == "a.txt" }))
+    let b = try #require(rows.first(where: { $0.originalName == "b.txt" }))
+    let c = try #require(rows.first(where: { $0.originalName == "c.bin" }))
+    #expect(a.status == "present")
+    #expect(a.storedRelPath == storedA.relativePath)
+    #expect(b.status == "missing")
+    #expect(c.status == "missing")
+}
+
+@Test func casRecoveryRestoresVideoWithoutMD5BySize() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    let videoData = Data(repeating: 0x56, count: 8192)
+    let videoStored = try store.media.storeData(videoData, ext: "mp4")
+    let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: 1, serverID: "1", sortSeq: 1000, createTime: 1000, rawType: 43, contentHash: "h1")
+    let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+    // 真实微信视频消息常常没有 md5/newmd5/rawmd5
+    let videoAtt = Attachment(kind: "video", size: Int64(videoData.count), status: "missing", extraJSON: "{\"attrs\":{\"length\":\"\(videoData.count)\"}}")
+    _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "video", typeBase: 43, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [videoAtt]))
+    #expect(try store.recoverFileAndVideoAttachmentsFromCAS() == 1)
+    let recovered = try #require(try store.attachments(messageID: 1).first)
+    #expect(recovered.status == "present")
+    #expect(recovered.storedRelPath == videoStored.relativePath)
+    #expect(recovered.mime == "video/mp4")
+}
+
+@Test func processRunnerHandlesLargeOutputAndTimeout() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let big = dir.appendingPathComponent("big.sh")
+    let bigBody = """
+    #!/bin/sh
+    i=0
+    while [ $i -lt 4000 ]; do
+      echo "stdout-line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      echo "stderr-line-$i-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" >&2
+      i=$((i+1))
+    done
+    exit 0
+    """
+    try bigBody.write(to: big, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: big.path)
+    let result = try ProcessRunner.run(executable: big, arguments: [], timeout: 30)
+    #expect(result.succeeded)
+    #expect(result.stdout.contains("stdout-line-3999"))
+    #expect(result.stderr.contains("stderr-line-3999"))
+
+    let slow = dir.appendingPathComponent("slow.sh")
+    let slowBody = """
+    #!/bin/sh
+    trap '' TERM
+    sleep 30
+    """
+    try slowBody.write(to: slow, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slow.path)
+    let start = Date()
+    let timedOut = try ProcessRunner.run(executable: slow, arguments: [], timeout: 0.5)
+    let elapsed = Date().timeIntervalSince(start)
+    #expect(!timedOut.succeeded)
+    #expect(elapsed < 5)
+}

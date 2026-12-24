@@ -107,17 +107,27 @@ public enum PostProcessor {
         voiceEnabled: Bool = true,
         ocrEnabled: Bool = true,
         limit: Int = 100,
+        retryIntervalSeconds: Int64 = 6 * 3600,
         log: (String) -> Void = { _ in },
         progress: (_ message: String, _ index: Int, _ total: Int) -> Void = { _, _, _ in }
     ) -> PostProcessReport {
         var report = PostProcessReport()
+        let now = Int64(Date().timeIntervalSince1970)
+        let retryCutoff = now - retryIntervalSeconds
         if voiceEnabled {
             if !VoiceTranscriptionService.locateTool().ready {
                 log("未检测到 whisper-cli 或模型，跳过语音转文字（可在设置中配置 FIG_WHISPER_MODEL）")
             } else {
+                // 已尝试且未到重试时间的记录让位给后续条目，避免前 LIMIT 条失败/无结果时永远饿死后面的数据
                 let rows = (try? store.db.query(
-                    "SELECT id, stored_rel_path FROM attachment WHERE kind = 'voice' AND status = 'present' AND transcription = '' AND stored_rel_path IS NOT NULL LIMIT ?",
-                    [.integer(Int64(limit))]
+                    """
+                    SELECT id, stored_rel_path FROM attachment
+                    WHERE kind = 'voice' AND status = 'present' AND transcription = ''
+                      AND stored_rel_path IS NOT NULL AND stored_rel_path <> ''
+                      AND (transcription_attempts = 0 OR transcription_attempted_at <= ?)
+                    ORDER BY id ASC LIMIT ?
+                    """,
+                    [.integer(retryCutoff), .integer(Int64(limit))]
                 )) ?? []
                 if !rows.isEmpty {
                     progress("正在语音转文字（0/\(rows.count)）…", 0, rows.count)
@@ -126,9 +136,13 @@ public enum PostProcessor {
                     let id = row.int64(0)
                     let rel = row.stringValue(1)
                     let url = store.media.url(for: rel)
-                    if let text = VoiceTranscriptionService.transcribe(audioURL: url) {
-                        try? store.updateAttachmentText(attachmentID: id, transcription: text)
+                    let text = VoiceTranscriptionService.transcribe(audioURL: url)
+                    try? store.db.transaction {
+                        try store.recordPostProcessAttempt(attachmentID: id, isOCR: false, text: text)
+                    }
+                    if let text {
                         report.transcribedVoices += 1
+                        _ = text
                     } else {
                         report.skipped += 1
                     }
@@ -137,9 +151,16 @@ public enum PostProcessor {
             }
         }
         if ocrEnabled {
+            // 仅 OCR 主图片附件，排除视频缩略图（role = thumb, kind = image）
             let rows = (try? store.db.query(
-                "SELECT id, stored_rel_path FROM attachment WHERE kind = 'image' AND status = 'present' AND ocr_text = '' AND stored_rel_path IS NOT NULL LIMIT ?",
-                [.integer(Int64(limit))]
+                """
+                SELECT id, stored_rel_path FROM attachment
+                WHERE kind = 'image' AND role = 'main' AND status = 'present' AND ocr_text = ''
+                  AND stored_rel_path IS NOT NULL AND stored_rel_path <> ''
+                  AND (ocr_attempts = 0 OR ocr_attempted_at <= ?)
+                ORDER BY id ASC LIMIT ?
+                """,
+                [.integer(retryCutoff), .integer(Int64(limit))]
             )) ?? []
             if !rows.isEmpty {
                 progress("正在图片文字识别（0/\(rows.count)）…", 0, rows.count)
@@ -148,8 +169,11 @@ public enum PostProcessor {
                 let id = row.int64(0)
                 let rel = row.stringValue(1)
                 let url = store.media.url(for: rel)
-                if let text = ImageOCRService.recognizeText(in: url) {
-                    try? store.updateAttachmentText(attachmentID: id, ocrText: text)
+                let text = ImageOCRService.recognizeText(in: url)
+                try? store.db.transaction {
+                    try store.recordPostProcessAttempt(attachmentID: id, isOCR: true, text: text)
+                }
+                if text != nil {
                     report.ocrImages += 1
                 } else {
                     report.skipped += 1

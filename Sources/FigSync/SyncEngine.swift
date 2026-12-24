@@ -142,6 +142,8 @@ public final class SyncEngine {
     ) throws -> SyncReport {
         var report = SyncReport()
         let runID = try store.startSyncRun(trigger: "manual")
+        // 本轮同步开始前已存在的最大附件 id；用于区分本轮新写入的附件，避免同一轮重复解析。
+        let existingAttachmentMaxID = (try? store.attachmentMaxID()) ?? 0
         var cancelled = false
         do {
             progress(SyncProgress(phase: "discover", message: "正在读取会话与联系人…"))
@@ -349,7 +351,11 @@ public final class SyncEngine {
             if options.resolveMedia {
                 // 先从 fig 本地媒体库恢复：微信删除记录后重新迁移时媒体源已不存在，但之前归档的文件/视频仍在 CAS 中
                 let casRecovered = (try? store.recoverFileAndVideoAttachmentsFromCAS(log: log)) ?? 0
-                let retry = try retryPendingAttachments(isCancelled: isCancelled, log: log, progress: progress, force: options.forceAttachmentRetry)
+                let retry = try retryPendingAttachments(
+                    isCancelled: isCancelled, log: log, progress: progress,
+                    force: options.forceAttachmentRetry,
+                    newAttachmentCutoff: existingAttachmentMaxID
+                )
                 report.attachmentsRetried = retry.retried
                 report.attachmentsRecovered = retry.recovered + casRecovered
             }
@@ -400,44 +406,60 @@ public final class SyncEngine {
         log("发现 \(rows.count) 条旧版本解析的消息，正在按当前规则重新解析…")
         progress(SyncProgress(phase: "reparse", message: "正在重新解析旧消息（0/\(rows.count) 条）…", itemIndex: 0, itemTotal: rows.count))
         let decoder = MessageDecoder(selfUsername: selfUsername)
+        let chunkSize = 100
         var count = 0
-        for row in rows {
+        while count < rows.count {
             if isCancelled() { throw FigError.cancelled }
-            let conversationID = row.int64(0)
-            let sourceMessageID = row.int64(1)
-            let senderUsername = row.stringValue(2)
-            let conversationUsername = row.stringValue(3)
-            let raw = RawSourceMessage(
-                sourceDB: row.stringValue(4), sourceTable: row.stringValue(5),
-                localID: row.int64(6), serverID: row.stringValue(7),
-                sortSeq: row.int64(8), createTime: row.int64(9),
-                rawType: row.int64(10), contentText: row.string(11),
-                contentBlob: row.blob(12), compressContent: row.blob(13),
-                packedInfo: row.blob(14), rawSource: row.string(15),
-                extraJSON: row.stringValue(16), contentHash: "reparse"
-            )
-            let sourceRow = SourceMessageRow.makeForReparse(
-                conversationUsername: conversationUsername, senderUsername: senderUsername,
-                sourceDB: raw.sourceDB, sourceTable: raw.sourceTable,
-                localID: raw.localID, serverID: raw.serverID,
-                sortSeq: raw.sortSeq, createTime: raw.createTime,
-                rawType: raw.rawType, contentText: raw.contentText,
-                contentBlob: raw.contentBlob, compressContent: raw.compressContent,
-                packedInfo: raw.packedInfo, rawSource: raw.rawSource,
-                extraJSON: raw.extraJSON
-            )
-            var decoded = decoder.decode(sourceRow)
-            if options.resolveMedia && !decoded.attachments.isEmpty {
-                decoded.attachments = mediaResolver.resolve(attachments: decoded.attachments, message: sourceRow)
+            let end = min(count + chunkSize, rows.count)
+            var prepared: [(conversationID: Int64, sourceMessageID: Int64, raw: RawSourceMessage, decoded: DecodedMessage)] = []
+            prepared.reserveCapacity(end - count)
+            for idx in count..<end {
+                let row = rows[idx]
+                let conversationID = row.int64(0)
+                let sourceMessageID = row.int64(1)
+                let senderUsername = row.stringValue(2)
+                let conversationUsername = row.stringValue(3)
+                let raw = RawSourceMessage(
+                    sourceDB: row.stringValue(4), sourceTable: row.stringValue(5),
+                    localID: row.int64(6), serverID: row.stringValue(7),
+                    sortSeq: row.int64(8), createTime: row.int64(9),
+                    rawType: row.int64(10), contentText: row.string(11),
+                    contentBlob: row.blob(12), compressContent: row.blob(13),
+                    packedInfo: row.blob(14), rawSource: row.string(15),
+                    extraJSON: row.stringValue(16), contentHash: "reparse"
+                )
+                let sourceRow = SourceMessageRow.makeForReparse(
+                    conversationUsername: conversationUsername, senderUsername: senderUsername,
+                    sourceDB: raw.sourceDB, sourceTable: raw.sourceTable,
+                    localID: raw.localID, serverID: raw.serverID,
+                    sortSeq: raw.sortSeq, createTime: raw.createTime,
+                    rawType: raw.rawType, contentText: raw.contentText,
+                    contentBlob: raw.contentBlob, compressContent: raw.compressContent,
+                    packedInfo: raw.packedInfo, rawSource: raw.rawSource,
+                    extraJSON: raw.extraJSON
+                )
+                var decoded = decoder.decode(sourceRow)
+                if options.resolveMedia && !decoded.attachments.isEmpty {
+                    decoded.attachments = mediaResolver.resolve(attachments: decoded.attachments, message: sourceRow)
+                }
+                prepared.append((conversationID, sourceMessageID, raw, decoded))
             }
-            _ = try store.upsertMessage(conversationID: conversationID, sourceMessageID: sourceMessageID, raw: raw, decoded: decoded)
-            count += 1
-            if count % 25 == 0 || count == rows.count {
-                progress(SyncProgress(
-                    phase: "reparse", message: "正在重新解析旧消息（\(count)/\(rows.count) 条）…",
-                    itemIndex: count, itemTotal: rows.count
-                ))
+            // 批量事务提交，避免逐条 autocommit 的 fsync 开销
+            try store.db.transaction {
+                for item in prepared {
+                    _ = try store.upsertMessage(
+                        conversationID: item.conversationID,
+                        sourceMessageID: item.sourceMessageID,
+                        raw: item.raw,
+                        decoded: item.decoded
+                    )
+                }
             }
+            count = end
+            progress(SyncProgress(
+                phase: "reparse", message: "正在重新解析旧消息（\(count)/\(rows.count) 条）…",
+                itemIndex: count, itemTotal: rows.count
+            ))
         }
         log("已重新解析 \(count) 条消息")
         return count
@@ -447,100 +469,209 @@ public final class SyncEngine {
         isCancelled: () -> Bool,
         log: (String) -> Void,
         progress: (SyncProgress) -> Void,
-        force: Bool
+        force: Bool,
+        newAttachmentCutoff: Int64
     ) throws -> (retried: Int, recovered: Int) {
-        let missing = try store.pendingAttachments()
-        // 校验已标记 present 的图片：文件不存在或不是有效图片（如历史错误写入的非图片数据）则重新解析
-        let presentImages = try store.presentAttachments(kind: "image")
-        var invalidPresent: [PendingAttachmentRow] = []
+        let backoffSeconds: Int64 = 3600
+        let pageSize = 500
+        struct WorkItem {
+            let item: PendingAttachmentRow
+            let wasIncompleteVideo: Bool
+            let wasCorruptPresent: Bool
+            let isVideoThumbRepair: Bool
+        }
+        var work: [WorkItem] = []
+        var seenIDs = Set<Int64>()
         var corruptAttachmentIDs = Set<Int64>()
-        for item in presentImages {
-            guard let rel = item.attachment.storedRelPath else {
-                invalidPresent.append(item)
-                continue
-            }
-            let url = store.media.url(for: rel)
-            if !Self.isValidImageFile(url) {
-                invalidPresent.append(item)
-                if let id = item.attachment.id { corruptAttachmentIDs.insert(id) }
+
+        func appendWork(_ row: PendingAttachmentRow, incompleteVideo: Bool = false, corruptPresent: Bool = false, thumbRepair: Bool = false) {
+            guard let id = row.attachment.id, seenIDs.insert(id).inserted else { return }
+            work.append(WorkItem(
+                item: row, wasIncompleteVideo: incompleteVideo,
+                wasCorruptPresent: corruptPresent, isVideoThumbRepair: thumbRepair
+            ))
+        }
+
+        // 1) 待重试附件（keyset 分页；退避在 SQL 中过滤），并处理本轮新插入的附件
+        try store.db.transaction {
+            var afterID: Int64 = 0
+            while true {
+                let page = try store.pendingAttachments(
+                    afterID: afterID, limit: pageSize,
+                    excludeBackoff: !force, backoffSeconds: backoffSeconds, minAttempts: 3
+                )
+                if page.isEmpty { break }
+                afterID = page.last?.attachment.id ?? afterID
+                for row in page {
+                    guard let id = row.attachment.id else { continue }
+                    if id > newAttachmentCutoff {
+                        // 本轮 processBatch/reparse 刚解析过：不再重复解析，只记一次失败尝试用于后续退避
+                        try store.recordAttachmentRetryFailure(attachmentID: id, error: row.attachment.status)
+                        continue
+                    }
+                    let isThumbRow = row.attachment.role == "thumb" && row.attachment.kind == "image"
+                    appendWork(row, thumbRepair: isThumbRow)
+                }
+                if page.count < pageSize { break }
             }
         }
-        let backoffIDs = force ? [] : ((try? store.backoffAttachmentIDs()) ?? [])
-        let filteredMissing = missing.filter { item in
-            guard let id = item.attachment.id else { return false }
-            // 已有缩略图的记录继续尝试寻找完整图（MediaResolver 会跳过重复解码缩略图）
-            if item.attachment.status == "thumb" { return true }
-            return !backoffIDs.contains(id)
-        }
-        // 已 present 但文件仍不完整的视频（例如微信只下载了部分分片）也进入重试；完整后会更新
-        let presentVideos = try store.presentAttachments(kind: "video")
-        var incompleteVideos: [PendingAttachmentRow] = []
-        for item in presentVideos {
-            guard let rel = item.attachment.storedRelPath, !rel.isEmpty, store.media.exists(rel) else {
-                invalidPresent.append(item)
-                continue
-            }
-            if !MediaResolver.isDecodableVideoFile(store.media.url(for: rel)) {
-                invalidPresent.append(item)
-                if let id = item.attachment.id { corruptAttachmentIDs.insert(id) }
-                continue
-            }
-            let expected = Self.expectedVideoLength(from: item.attachment)
-            if let expected, expected > 0, item.attachment.size < expected {
-                incompleteVideos.append(item)
+
+        // 2) 校验此前已 present 的附件：文件丢失/损坏/视频不完整则重新解析
+        func collectPresent(kind: String, handler: (PendingAttachmentRow) throws -> Void) throws {
+            var afterID: Int64 = 0
+            while true {
+                let page = try store.presentAttachments(kind: kind, afterID: afterID, limit: pageSize)
+                if page.isEmpty { break }
+                afterID = page.last?.attachment.id ?? afterID
+                for row in page where (row.attachment.id ?? 0) <= newAttachmentCutoff {
+                    try handler(row)
+                }
+                if page.count < pageSize { break }
             }
         }
-        // 其他已 present 但本地文件丢失/被清掉的附件也重新尝试解析
+
+        try collectPresent(kind: "image") { row in
+            guard let id = row.attachment.id else { return }
+            let rel = row.attachment.storedRelPath ?? ""
+            let url = rel.isEmpty ? nil : store.media.url(for: rel)
+            let valid = url.map { FileManager.default.fileExists(atPath: $0.path) && Self.isValidImageFile($0) } ?? false
+            if !valid {
+                corruptAttachmentIDs.insert(id)
+                if let url, FileManager.default.fileExists(atPath: url.path) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                let isThumb = row.attachment.role == "thumb"
+                if !isThumb { appendWork(row, corruptPresent: true) }
+                else { appendWork(row, corruptPresent: true, thumbRepair: true) }
+            }
+        }
+        try collectPresent(kind: "video") { row in
+            guard let id = row.attachment.id else { return }
+            let rel = row.attachment.storedRelPath ?? ""
+            let url = rel.isEmpty ? nil : store.media.url(for: rel)
+            let exists = url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+            if !exists || !MediaResolver.isDecodableVideoFile(url!) {
+                corruptAttachmentIDs.insert(id)
+                if let url, exists { try? FileManager.default.removeItem(at: url) }
+                appendWork(row, corruptPresent: true)
+                return
+            }
+            let expected = Self.expectedVideoLength(from: row.attachment)
+            if let expected, expected > 0, row.attachment.size < expected {
+                appendWork(row, incompleteVideo: true)
+            }
+        }
         for kind in ["file", "voice", "sticker"] {
-            let presentItems = try store.presentAttachments(kind: kind)
-            for item in presentItems {
-                guard let rel = item.attachment.storedRelPath, !rel.isEmpty, store.media.exists(rel) else {
-                    invalidPresent.append(item)
-                    continue
+            try collectPresent(kind: kind) { row in
+                guard let id = row.attachment.id else { return }
+                let rel = row.attachment.storedRelPath ?? ""
+                if rel.isEmpty || !store.media.exists(rel) {
+                    corruptAttachmentIDs.insert(id)
+                    appendWork(row, corruptPresent: true)
                 }
             }
         }
-        let pending = filteredMissing + invalidPresent + incompleteVideos
-        guard !pending.isEmpty else { return (0, 0) }
-        log("发现 \(missing.count) 个缺失/失败附件、\(invalidPresent.count) 个损坏图片，正在重试解析…")
-        progress(SyncProgress(phase: "retry", message: "正在重试缺失/损坏附件（0/\(pending.count) 个）…", itemIndex: 0, itemTotal: pending.count))
+
+        guard !work.isEmpty else { return (0, 0) }
+        log("发现 \(work.count) 个待重试/修复附件，正在处理…")
+        progress(SyncProgress(phase: "retry", message: "正在重试缺失/损坏附件（0/\(work.count) 个）…", itemIndex: 0, itemTotal: work.count))
         var retried = 0
         var recovered = 0
-        for (pendingIndex, item) in pending.enumerated() {
+        for (pendingIndex, workItem) in work.enumerated() {
             if isCancelled() { throw FigError.cancelled }
-            if (pendingIndex + 1) % 5 == 0 || pendingIndex + 1 == pending.count {
+            if (pendingIndex + 1) % 5 == 0 || pendingIndex + 1 == work.count {
                 progress(SyncProgress(
-                    phase: "retry", message: "正在重试缺失/损坏附件（\(pendingIndex + 1)/\(pending.count) 个）…",
-                    itemIndex: pendingIndex + 1, itemTotal: pending.count
+                    phase: "retry", message: "正在重试缺失/损坏附件（\(pendingIndex + 1)/\(work.count) 个）…",
+                    itemIndex: pendingIndex + 1, itemTotal: work.count
                 ))
             }
+            let item = workItem.item
             guard let attachmentID = item.attachment.id else { continue }
-            if corruptAttachmentIDs.contains(attachmentID), let rel = item.attachment.storedRelPath {
-                // 删除损坏的 CAS 文件，避免内容寻址写入时因同名文件存在而跳过
-                try? FileManager.default.removeItem(at: store.media.url(for: rel))
-            }
             let stub = SourceMessageRow.makeStub(
                 localID: item.localID, serverID: item.serverID,
                 createTime: item.createTime, conversationUsername: item.conversationUsername
             )
-            let resolvedList = mediaResolver.resolve(attachments: [item.attachment], message: stub)
-            guard var first = resolvedList.first else { continue }
+
+            if workItem.isVideoThumbRepair {
+                // 视频缩略图依赖父视频重新解析；不能按普通图片（无 md5）处理
+                let siblings = (try? store.attachments(messageID: item.messageID)) ?? []
+                guard let parent = siblings.first(where: { $0.kind == "video" && $0.role != "thumb" }) else {
+                    try store.db.transaction {
+                        try store.recordAttachmentRetryFailure(attachmentID: attachmentID, error: "thumb_no_parent")
+                    }
+                    continue
+                }
+                let resolvedList = mediaResolver.resolve(attachments: [parent], message: stub)
+                let thumbExtra = resolvedList.first(where: { $0.role == "thumb" && $0.kind == "image" && $0.status == "present" })
+                retried += 1
+                try store.db.transaction {
+                    if var thumbExtra {
+                        // 直接修复这条现有缩略图记录（文件可能丢失但元数据未变，不能只看 unchanged）
+                        thumbExtra.id = attachmentID
+                        thumbExtra.messageId = item.messageID
+                        try store.updateAttachmentResolution(attachmentID: attachmentID, resolved: thumbExtra)
+                        try? store.clearAttachmentRetry(attachmentID: attachmentID)
+                        recovered += 1
+                    } else {
+                        try store.recordAttachmentRetryFailure(attachmentID: attachmentID, error: "thumb_missing")
+                    }
+                }
+                continue
+            }
+
+            let original = item.attachment
+            let isCorruptPresent = workItem.wasCorruptPresent || corruptAttachmentIDs.contains(attachmentID)
+            let resolvedList = mediaResolver.resolve(attachments: [original], message: stub)
+            guard var resolved = resolvedList.first else { continue }
+            let extras = Array(resolvedList.dropFirst())
             retried += 1
-            if first.status == "present" && (item.attachment.status != "present" || corruptAttachmentIDs.contains(attachmentID)) { recovered += 1 }
-            if first.status == "thumb" && ((item.attachment.status != "thumb" && item.attachment.status != "present") || corruptAttachmentIDs.contains(attachmentID)) { recovered += 1 }
-            // 对于损坏的 present 附件：若能回退缩略图则采用缩略图，否则回退为 missing 以便 UI 显示占位
-            if first.status != "present" && first.status != "thumb" && item.attachment.status == "present" {
-                first.status = "missing"
+
+            // 对有效但未完成的视频：保留已有 present，不因源文件不可用而丢失
+            if original.status == "present", !isCorruptPresent,
+               resolved.status != "present", resolved.status != "thumb" {
+                resolved = original
             }
-            // 保持已有有效缩略图（status/path 未变化）不覆盖更新
-            let unchanged = (first.status == item.attachment.status && first.storedRelPath == item.attachment.storedRelPath && first.sha256 == item.attachment.sha256)
-            if !unchanged {
-                try store.updateAttachmentResolution(attachmentID: attachmentID, resolved: first)
+            let expectedLength = Self.expectedVideoLength(from: original)
+            let stillIncompleteVideo: Bool = {
+                guard workItem.wasIncompleteVideo, resolved.status == "present" else { return false }
+                if let expected = expectedLength, expected > 0, resolved.size < expected { return true }
+                return false
+            }()
+            let unchanged = resolved.status == original.status
+                && resolved.storedRelPath == original.storedRelPath
+                && resolved.sha256 == original.sha256
+                && resolved.size == original.size
+                && resolved.mime == original.mime
+            // 注意：损坏 present 文件的元数据可能未变（sha/路径相同），修复后 unchanged 为 true 仍应计入恢复
+            if resolved.status == "present", original.status != "present" || isCorruptPresent {
+                recovered += 1
+            } else if resolved.status == "thumb", original.status != "thumb",
+                      original.status != "present" || isCorruptPresent {
+                recovered += 1
             }
-            if first.status == "present" || first.status == "thumb" {
-                try? store.clearAttachmentRetry(attachmentID: attachmentID)
+            let shouldRecordFailure: Bool
+            if resolved.status == "missing" || resolved.status == "error" || resolved.status == "pending" {
+                shouldRecordFailure = true
+            } else if resolved.status == "thumb" && original.status == "thumb" && unchanged {
+                // 只有缩略图且没有找到完整图：记录失败用于退避，避免每次同步重扫
+                shouldRecordFailure = true
+            } else if resolved.status == "present" && stillIncompleteVideo {
+                shouldRecordFailure = true
             } else {
-                try? store.recordAttachmentRetryFailure(attachmentID: attachmentID, error: first.status)
+                shouldRecordFailure = false
+            }
+            try store.db.transaction {
+                if !unchanged {
+                    try store.updateAttachmentResolution(attachmentID: attachmentID, resolved: resolved)
+                }
+                for extra in extras {
+                    _ = try store.upsertExtraAttachment(messageID: item.messageID, extra: extra)
+                }
+                if shouldRecordFailure {
+                    try store.recordAttachmentRetryFailure(attachmentID: attachmentID, error: resolved.status)
+                } else {
+                    try? store.clearAttachmentRetry(attachmentID: attachmentID)
+                }
             }
         }
         log("附件重试完成：恢复 \(recovered) / 重试 \(retried)")

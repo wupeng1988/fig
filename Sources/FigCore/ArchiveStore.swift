@@ -311,12 +311,20 @@ public final class ArchiveStore {
     }
 
     public func updateSearchDocument(messageID: Int64, conversationID: Int64, content: String) throws {
-        try db.execute("DELETE FROM message_fts WHERE message_id = ?", [.integer(messageID)])
-        let old = try db.queryOne("SELECT content FROM search_document WHERE message_id = ?", [.integer(messageID)])
+        let old = try db.queryOne(
+            "SELECT content, conversation_id FROM search_document WHERE message_id = ?",
+            [.integer(messageID)]
+        )
         let normalized = content.trimmingCharacters(in: .whitespacesAndNewlines)
         if normalized.isEmpty {
-            try db.execute("DELETE FROM search_document WHERE message_id = ?", [.integer(messageID)])
-            _ = old
+            if old != nil {
+                try db.execute("DELETE FROM search_document WHERE message_id = ?", [.integer(messageID)])
+                try db.execute("DELETE FROM message_fts WHERE rowid = ?", [.integer(messageID)])
+            }
+            return
+        }
+        // 内容未变化时跳过写库与 FTS 重建（消息重同步/重复解析场景较多）。
+        if let old, old.stringValue(0) == normalized, old.int64(1) == conversationID {
             return
         }
         try db.execute(
@@ -326,9 +334,10 @@ public final class ArchiveStore {
             """,
             [.integer(messageID), .integer(conversationID), .text(normalized)]
         )
+        try db.execute("DELETE FROM message_fts WHERE rowid = ?", [.integer(messageID)])
         try db.execute(
-            "INSERT INTO message_fts(content, message_id, conversation_id) VALUES (?, ?, ?)",
-            [.text(normalized), .integer(messageID), .integer(conversationID)]
+            "INSERT INTO message_fts(rowid, content, message_id, conversation_id) VALUES (?, ?, ?, ?)",
+            [.integer(messageID), .text(normalized), .integer(messageID), .integer(conversationID)]
         )
     }
 
@@ -490,6 +499,55 @@ public final class ArchiveStore {
         }
     }
 
+    /// 按 (sort_seq, local_id) 升序分页加载消息及其附件，供导出等大会话场景流式处理。
+    public func messagesAscending(
+        conversationID: Int64,
+        afterSortSeq: Int64? = nil,
+        afterLocalID: Int64 = 0,
+        limit: Int = 500
+    ) throws -> [StoredMessage] {
+        var sql = """
+            SELECT id, conversation_id, source_message_id, server_id, sort_seq, local_id, create_time,
+                   sender_username, direction, type_raw, type_base, subtype, category, payload_json,
+                   search_text, status, parser_version, source_present
+            FROM message WHERE conversation_id = ?
+            """
+        var params: [SQLiteValue] = [.integer(conversationID)]
+        if let afterSortSeq {
+            sql += " AND (sort_seq > ? OR (sort_seq = ? AND local_id > ?))"
+            params.append(.integer(afterSortSeq))
+            params.append(.integer(afterSortSeq))
+            params.append(.integer(afterLocalID))
+        }
+        sql += " ORDER BY sort_seq ASC, local_id ASC LIMIT ?"
+        params.append(.integer(Int64(limit)))
+        let rows = try db.query(sql, params)
+        guard !rows.isEmpty else { return [] }
+        let ids = rows.map { $0.int64(0) }
+        let placeholders = ids.map { _ in "?" }.joined(separator: ",")
+        let attachmentRows = try db.query(
+            """
+            SELECT id, message_id, role, kind, sha256, stored_rel_path, size, mime,
+                   original_name, source_rel_path, width, height, duration_ms, status,
+                   transcription, ocr_text, extra_json, created_at, updated_at
+            FROM attachment WHERE message_id IN (\(placeholders))
+            ORDER BY id ASC
+            """,
+            ids.map { .integer($0) }
+        )
+        var attachmentsByMessage: [Int64: [Attachment]] = [:]
+        attachmentsByMessage.reserveCapacity(rows.count)
+        for row in attachmentRows {
+            let attachment = Self.decodeAttachment(row)
+            if let messageID = attachment.messageId {
+                attachmentsByMessage[messageID, default: []].append(attachment)
+            }
+        }
+        return rows.map { row in
+            decodeMessage(row, attachments: attachmentsByMessage[row.int64(0)] ?? [])
+        }
+    }
+
     public func message(id: Int64) throws -> StoredMessage? {
         let row = try db.queryOne(
             """
@@ -587,6 +645,7 @@ public final class ArchiveStore {
         guard !trimmed.isEmpty else { return [] }
         var messageIDs: [Int64] = []
         let useFTS = trimmed.count >= 3
+        var needsLikeFallback = !useFTS
         if useFTS {
             let escaped = trimmed.replacingOccurrences(of: "\"", with: "\"\"")
             let match = "\"\(escaped)\""
@@ -616,11 +675,13 @@ public final class ArchiveStore {
                 sql += " ORDER BY m.create_time DESC, m.id DESC LIMIT ?"
                 params.append(.integer(Int64(limit)))
                 messageIDs = try db.query(sql, params).map { $0.int64(0) }
+                // FTS 正常返回 0 命中时不再做全表 LIKE 扫描；只有 FTS 查询异常才回退。
             } catch {
                 messageIDs = []
+                needsLikeFallback = true
             }
         }
-        if messageIDs.isEmpty {
+        if needsLikeFallback && messageIDs.isEmpty {
             var sql = """
                 SELECT m.id FROM message m
                 JOIN search_document s ON s.message_id = m.id
@@ -706,7 +767,7 @@ public final class ArchiveStore {
                 let conv = row.int64(1)
                 let text = row.stringValue(2)
                 try db.execute("INSERT INTO search_document(message_id, conversation_id, content) VALUES (?, ?, ?)", [.integer(id), .integer(conv), .text(text)])
-                try db.execute("INSERT INTO message_fts(content, message_id, conversation_id) VALUES (?, ?, ?)", [.text(text), .integer(id), .integer(conv)])
+                try db.execute("INSERT INTO message_fts(rowid, content, message_id, conversation_id) VALUES (?, ?, ?, ?)", [.integer(id), .text(text), .integer(id), .integer(conv)])
             }
         }
     }
@@ -834,7 +895,7 @@ extension ArchiveStore {
         )
     }
 
-    public func attachments(conversationID: Int64? = nil, kind: String? = nil, search: String? = nil, limit: Int = 500, offset: Int = 0) throws -> [AttachmentWithContext] {
+    public func attachments(conversationID: Int64? = nil, kind: String? = nil, search: String? = nil, limit: Int = 500, offset: Int = 0, excludeRole: String? = nil) throws -> [AttachmentWithContext] {
         var sql = """
             SELECT a.id, a.message_id, a.role, a.kind, a.sha256, a.stored_rel_path, a.size, a.mime,
                    a.original_name, a.source_rel_path, a.width, a.height, a.duration_ms, a.status,
@@ -854,6 +915,10 @@ extension ArchiveStore {
         if let kind, !kind.isEmpty {
             sql += " AND a.kind = ?"
             params.append(.text(kind))
+        }
+        if let excludeRole, !excludeRole.isEmpty {
+            sql += " AND a.role <> ?"
+            params.append(.text(excludeRole))
         }
         if let search = search?.trimmingCharacters(in: .whitespacesAndNewlines), !search.isEmpty {
             let pattern = "%" + search
@@ -933,6 +998,41 @@ extension ArchiveStore {
             [.text(newTranscription), .text(newOCR), .integer(Int64(Date().timeIntervalSince1970)), .integer(attachmentID)]
         )
         try refreshSearchDocumentForMessage(messageID: messageID)
+    }
+
+    /// 记录一次语音转写/OCR 尝试（成功则同时写入文本并刷新搜索索引；失败也记录尝试时间用于退避）。
+    public func recordPostProcessAttempt(attachmentID: Int64, isOCR: Bool, text: String?) throws {
+        let now = Int64(Date().timeIntervalSince1970)
+        guard let row = try db.queryOne("SELECT message_id FROM attachment WHERE id = ?", [.integer(attachmentID)]) else { return }
+        let messageID = row.int64(0)
+        let cleaned = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isOCR {
+            if cleaned.isEmpty {
+                try db.execute(
+                    "UPDATE attachment SET ocr_attempts = ocr_attempts + 1, ocr_attempted_at = ?, updated_at = ? WHERE id = ?",
+                    [.integer(now), .integer(now), .integer(attachmentID)]
+                )
+            } else {
+                try db.execute(
+                    "UPDATE attachment SET ocr_text = ?, ocr_attempts = ocr_attempts + 1, ocr_attempted_at = ?, updated_at = ? WHERE id = ?",
+                    [.text(cleaned), .integer(now), .integer(now), .integer(attachmentID)]
+                )
+                try refreshSearchDocumentForMessage(messageID: messageID)
+            }
+        } else {
+            if cleaned.isEmpty {
+                try db.execute(
+                    "UPDATE attachment SET transcription_attempts = transcription_attempts + 1, transcription_attempted_at = ?, updated_at = ? WHERE id = ?",
+                    [.integer(now), .integer(now), .integer(attachmentID)]
+                )
+            } else {
+                try db.execute(
+                    "UPDATE attachment SET transcription = ?, transcription_attempts = transcription_attempts + 1, transcription_attempted_at = ?, updated_at = ? WHERE id = ?",
+                    [.text(cleaned), .integer(now), .integer(now), .integer(attachmentID)]
+                )
+                try refreshSearchDocumentForMessage(messageID: messageID)
+            }
+        }
     }
 
     public func refreshSearchDocumentForMessage(messageID: Int64) throws {
@@ -1074,10 +1174,35 @@ public struct PendingAttachmentRow: Equatable, Sendable {
 }
 
 extension ArchiveStore {
-    /// 查询尚未归档成功的附件（missing/error/pending），用于后续同步重试。
-    public func pendingAttachments(limit: Int = 5000) throws -> [PendingAttachmentRow] {
-        let rows = try db.query(
-            """
+    private static func decodePendingRow(_ row: SQLiteRow) -> PendingAttachmentRow {
+        let attachment = Attachment(
+            id: row.int64(0), messageId: row.int64(1), role: row.stringValue(2),
+            kind: row.stringValue(3), sha256: row.string(4), storedRelPath: row.string(5),
+            size: row.int64(6), mime: row.stringValue(7), originalName: row.stringValue(8),
+            sourceRelPath: row.stringValue(9), width: row.int(10).map { Int($0) },
+            height: row.int(11).map { Int($0) }, durationMs: row.int(12).map { Int($0) },
+            status: row.stringValue(13), transcription: row.stringValue(14),
+            ocrText: row.stringValue(15), extraJSON: row.stringValue(16),
+            createdAt: row.int64(17), updatedAt: row.int64(18)
+        )
+        return PendingAttachmentRow(
+            attachment: attachment, messageID: row.int64(1), conversationID: row.int64(19),
+            conversationUsername: row.stringValue(23), serverID: row.stringValue(20),
+            localID: row.int64(21), createTime: row.int64(22)
+        )
+    }
+
+    /// 查询尚未归档成功的附件（missing/error/pending/thumb）。
+    /// 通过 `afterID` 做 keyset 分页，避免旧数据被 LIMIT 截断后永远得不到重试。
+    /// `excludeBackoff` 为 true 时在 SQL 中排除退避窗口内的附件。
+    public func pendingAttachments(
+        afterID: Int64 = 0,
+        limit: Int = 1000,
+        excludeBackoff: Bool = false,
+        backoffSeconds: Int64 = 3600,
+        minAttempts: Int = 3
+    ) throws -> [PendingAttachmentRow] {
+        var sql = """
             SELECT a.id, a.message_id, a.role, a.kind, a.sha256, a.stored_rel_path, a.size, a.mime,
                    a.original_name, a.source_rel_path, a.width, a.height, a.duration_ms, a.status,
                    a.transcription, a.ocr_text, a.extra_json, a.created_at, a.updated_at,
@@ -1087,36 +1212,27 @@ extension ArchiveStore {
             JOIN conversation c ON c.id = m.conversation_id
             WHERE a.status IN ('missing', 'error', 'pending', 'thumb')
               AND a.kind IN ('image', 'video', 'voice', 'file', 'sticker')
-            ORDER BY m.create_time DESC, a.id ASC
-            LIMIT ?
-            """,
-            [.integer(Int64(limit))]
-        )
-        return rows.map { row in
-            let attachment = Attachment(
-                id: row.int64(0), messageId: row.int64(1), role: row.stringValue(2),
-                kind: row.stringValue(3), sha256: row.string(4), storedRelPath: row.string(5),
-                size: row.int64(6), mime: row.stringValue(7), originalName: row.stringValue(8),
-                sourceRelPath: row.stringValue(9), width: row.int(10).map { Int($0) },
-                height: row.int(11).map { Int($0) }, durationMs: row.int(12).map { Int($0) },
-                status: row.stringValue(13), transcription: row.stringValue(14),
-                ocrText: row.stringValue(15), extraJSON: row.stringValue(16),
-                createdAt: row.int64(17), updatedAt: row.int64(18)
-            )
-            return PendingAttachmentRow(
-                attachment: attachment,
-                messageID: row.int64(1),
-                conversationID: row.int64(19),
-                conversationUsername: row.stringValue(23),
-                serverID: row.stringValue(20),
-                localID: row.int64(21),
-                createTime: row.int64(22)
-            )
+              AND a.id > ?
+            """
+        var params: [SQLiteValue] = [.integer(afterID)]
+        if excludeBackoff {
+            let cutoff = Int64(Date().timeIntervalSince1970) - backoffSeconds
+            sql += """
+             AND NOT EXISTS (
+               SELECT 1 FROM attachment_retry r
+               WHERE r.attachment_id = a.id AND r.attempts >= ? AND r.last_attempt_at > ?
+             )
+            """
+            params.append(.integer(Int64(minAttempts)))
+            params.append(.integer(cutoff))
         }
+        sql += " ORDER BY a.id ASC LIMIT ?"
+        params.append(.integer(Int64(limit)))
+        return try db.query(sql, params).map(Self.decodePendingRow)
     }
 
-    /// 查询所有已归档为 present 的指定类型附件（用于校验文件是否仍然有效）。
-    public func presentAttachments(kind: String, limit: Int = 10000) throws -> [PendingAttachmentRow] {
+    /// 按 id 分页查询已归档为 present 的指定类型附件（用于校验文件是否仍然有效）。
+    public func presentAttachments(kind: String, afterID: Int64 = 0, limit: Int = 1000) throws -> [PendingAttachmentRow] {
         let rows = try db.query(
             """
             SELECT a.id, a.message_id, a.role, a.kind, a.sha256, a.stored_rel_path, a.size, a.mime,
@@ -1126,29 +1242,74 @@ extension ArchiveStore {
             FROM attachment a
             JOIN message m ON m.id = a.message_id
             JOIN conversation c ON c.id = m.conversation_id
-            WHERE a.status = 'present' AND a.kind = ?
-            ORDER BY m.create_time DESC, a.id ASC
+            WHERE a.status = 'present' AND a.kind = ? AND a.id > ?
+            ORDER BY a.id ASC
             LIMIT ?
             """,
-            [.text(kind), .integer(Int64(limit))]
+            [.text(kind), .integer(afterID), .integer(Int64(limit))]
         )
-        return rows.map { row in
-            let attachment = Attachment(
-                id: row.int64(0), messageId: row.int64(1), role: row.stringValue(2),
-                kind: row.stringValue(3), sha256: row.string(4), storedRelPath: row.string(5),
-                size: row.int64(6), mime: row.stringValue(7), originalName: row.stringValue(8),
-                sourceRelPath: row.stringValue(9), width: row.int(10).map { Int($0) },
-                height: row.int(11).map { Int($0) }, durationMs: row.int(12).map { Int($0) },
-                status: row.stringValue(13), transcription: row.stringValue(14),
-                ocrText: row.stringValue(15), extraJSON: row.stringValue(16),
-                createdAt: row.int64(17), updatedAt: row.int64(18)
-            )
-            return PendingAttachmentRow(
-                attachment: attachment, messageID: row.int64(1), conversationID: row.int64(19),
-                conversationUsername: row.stringValue(23), serverID: row.stringValue(20),
-                localID: row.int64(21), createTime: row.int64(22)
-            )
+        return rows.map(Self.decodePendingRow)
+    }
+
+    public func attachmentMaxID() throws -> Int64 {
+        try db.queryOne("SELECT COALESCE(MAX(id), 0) FROM attachment")?.int64(0) ?? 0
+    }
+
+    /// 插入/更新视频缩略图等额外附件：同 role+kind 已可用时保留，否则插入或替换不可用记录。
+    @discardableResult
+    public func upsertExtraAttachment(messageID: Int64, extra: Attachment, now: Int64 = Int64(Date().timeIntervalSince1970)) throws -> Bool {
+        let existing = try db.query(
+            "SELECT id, status FROM attachment WHERE message_id = ? AND role = ? AND kind = ? ORDER BY id ASC",
+            [.integer(messageID), .text(extra.role), .text(extra.kind)]
+        )
+        if let usable = existing.first(where: { let s = $0.stringValue(1); return s == "present" || s == "thumb" }) {
+            _ = usable
+            return false
         }
+        if let first = existing.first {
+            let id = first.int64(0)
+            try db.execute(
+                """
+                UPDATE attachment SET sha256 = ?, stored_rel_path = ?, size = ?, mime = ?,
+                  original_name = ?, source_rel_path = ?, width = ?, height = ?, duration_ms = ?,
+                  status = ?, extra_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                [
+                    extra.sha256.map { .text($0) } ?? .null,
+                    extra.storedRelPath.map { .text($0) } ?? .null,
+                    .integer(extra.size), .text(extra.mime), .text(extra.originalName),
+                    .text(extra.sourceRelPath),
+                    extra.width.map { .integer(Int64($0)) } ?? .null,
+                    extra.height.map { .integer(Int64($0)) } ?? .null,
+                    extra.durationMs.map { .integer(Int64($0)) } ?? .null,
+                    .text(extra.status), .text(extra.extraJSON), .integer(now), .integer(id),
+                ]
+            )
+            try? clearAttachmentRetry(attachmentID: id)
+            return true
+        }
+        try db.execute(
+            """
+            INSERT INTO attachment(message_id, role, kind, sha256, stored_rel_path, size, mime,
+              original_name, source_rel_path, width, height, duration_ms, status, transcription,
+              ocr_text, extra_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                .integer(messageID), .text(extra.role), .text(extra.kind),
+                extra.sha256.map { .text($0) } ?? .null,
+                extra.storedRelPath.map { .text($0) } ?? .null,
+                .integer(extra.size), .text(extra.mime), .text(extra.originalName),
+                .text(extra.sourceRelPath),
+                extra.width.map { .integer(Int64($0)) } ?? .null,
+                extra.height.map { .integer(Int64($0)) } ?? .null,
+                extra.durationMs.map { .integer(Int64($0)) } ?? .null,
+                .text(extra.status), .text(extra.transcription), .text(extra.ocrText),
+                .text(extra.extraJSON), .integer(now), .integer(now),
+            ]
+        )
+        return true
     }
 
     /// 用重试解析结果更新附件（保留 transcription/ocr_text）。
@@ -1218,15 +1379,26 @@ extension ArchiveStore {
             referenced.insert(media.url(for: row.stringValue(0)).standardizedFileURL.path)
         }
         let fm = FileManager.default
-        guard let enumerator = fm.enumerator(at: media.mediaDirectory, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        guard let enumerator = fm.enumerator(at: media.mediaDirectory, includingPropertiesForKeys: keys, options: []) else {
             return (0, 0)
         }
         var removedFiles = 0
         var removedBytes: Int64 = 0
         var candidates: [URL] = []
+        let tempCutoff = Date().addingTimeInterval(-3600)
         for case let url as URL in enumerator {
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-            if url.path.contains("/.incoming/") { candidates.append(url); continue }
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true else { continue }
+            let name = url.lastPathComponent
+            let isTemp = name.hasPrefix(".") || url.path.contains("/.incoming/")
+            if isTemp {
+                // 正在写入的临时文件可能属于进行中的同步；仅清理超过 1 小时的残留。
+                if let mtime = values.contentModificationDate, mtime < tempCutoff {
+                    candidates.append(url)
+                }
+                continue
+            }
             if !referenced.contains(url.standardizedFileURL.path) {
                 candidates.append(url)
             }
@@ -1238,8 +1410,9 @@ extension ArchiveStore {
                 removedBytes += size
             }
         }
-        // 清理空目录
-        if let dirs = fm.enumerator(at: media.mediaDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+        // 清理空目录（不删除媒体根目录本身）
+        let mediaRoot = media.mediaDirectory.standardizedFileURL.path
+        if let dirs = fm.enumerator(at: media.mediaDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
             var dirList: [URL] = []
             for case let url as URL in dirs {
                 if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
@@ -1247,6 +1420,7 @@ extension ArchiveStore {
                 }
             }
             for dir in dirList.sorted(by: { $0.path.count > $1.path.count }) {
+                if dir.standardizedFileURL.path == mediaRoot { continue }
                 if let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
                     try? fm.removeItem(at: dir)
                 }
@@ -1329,7 +1503,7 @@ extension ArchiveStore {
                 let keeper = try pickKeeper(from: group.map(\.id))
                 for dropped in group.map(\.id) where dropped != keeper {
                     try mergeMessageAttachments(from: dropped, to: keeper)
-                    try db.execute("DELETE FROM message_fts WHERE message_id = ?", [.integer(dropped)])
+                    try db.execute("DELETE FROM message_fts WHERE rowid = ?", [.integer(dropped)])
                     try db.execute("DELETE FROM search_document WHERE message_id = ?", [.integer(dropped)])
                     let sourceRow = try db.queryOne("SELECT source_message_id FROM message WHERE id = ?", [.integer(dropped)])
                     try db.execute("DELETE FROM message WHERE id = ?", [.integer(dropped)])

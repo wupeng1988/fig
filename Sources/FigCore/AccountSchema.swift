@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AccountSchema {
-    public static let currentVersion = 2
+    public static let currentVersion = 3
 
     public static let v1 = """
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -177,6 +177,24 @@ public enum AccountSchema {
     );
     """
 
+    public static let v3 = """
+    CREATE TABLE IF NOT EXISTS media_hash_cache (
+      relative_path TEXT PRIMARY KEY,
+      size          INTEGER NOT NULL,
+      mtime_us      INTEGER NOT NULL,
+      md5           TEXT NOT NULL,
+      sha256        TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_attachment_status_id ON attachment(status, id);
+    CREATE INDEX IF NOT EXISTS idx_attachment_message_role_kind ON attachment(message_id, role, kind);
+
+    -- 重建 FTS 映射，使 rowid == message_id，便于 O(log n) 删除/更新
+    DELETE FROM message_fts;
+    INSERT INTO message_fts(rowid, content, message_id, conversation_id)
+      SELECT message_id, content, message_id, conversation_id FROM search_document;
+    """
+
     public static func migrate(_ db: SQLiteDatabase) throws {
         let current = try db.userVersion()
         guard current < currentVersion else { return }
@@ -202,6 +220,28 @@ public enum AccountSchema {
                     "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')"
                 )
                 try db.setUserVersion(2)
+            }
+            if current < 3 {
+                // ALTER TABLE ADD COLUMN 不幂等（sqlcipher_export 等导出可能重置 user_version），先检查列是否存在
+                let existingColumns = Set(try db.columnNames(table: "attachment"))
+                let requiredColumns: [(String, String)] = [
+                    ("transcription_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                    ("transcription_attempted_at", "INTEGER NOT NULL DEFAULT 0"),
+                    ("ocr_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                    ("ocr_attempted_at", "INTEGER NOT NULL DEFAULT 0"),
+                ]
+                for (name, definition) in requiredColumns where !existingColumns.contains(name) {
+                    try db.execute("ALTER TABLE attachment ADD COLUMN \(name) \(definition)")
+                }
+                try db.executeScript(v3)
+                try db.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at, description) VALUES (3, ?, ?)",
+                    [.integer(Int64(Date().timeIntervalSince1970)), .text("post-process attempts, CAS hash cache, FTS rowid mapping")]
+                )
+                try db.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3')"
+                )
+                try db.setUserVersion(3)
             }
         }
     }

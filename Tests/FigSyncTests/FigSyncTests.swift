@@ -1473,3 +1473,210 @@ private func syncTestTimestamp(year: Int, month: Int, day: Int) -> Int64 {
     let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
     #expect(try store.attachments(messageID: msgID).first?.status == "missing")
 }
+
+// MARK: - 回归测试：附件重试/恢复修复
+
+@Test func videoPresentPreservedWhenSourceRemovedAndNotDowngraded() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let videoDir = fixture.accountDir.appendingPathComponent("msg/video/2026-12", isDirectory: true)
+    try FileManager.default.createDirectory(at: videoDir, withIntermediateDirectories: true)
+    let partial = Data(repeating: 0x50, count: 100)
+    let mp4 = videoDir.appendingPathComponent("partial.mp4")
+    try partial.write(to: mp4)
+    let thumb = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4])
+    try thumb.write(to: videoDir.appendingPathComponent("partial.jpg"))
+    let xml = "<videomsg length=\"200\" playlength=\"16\" cdnthumblength=\"8\"/>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 43, sortSeq: 1000, createTime: 1000, content: xml)
+
+    _ = try fixture.sync()
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    var atts = try store.attachments(messageID: msgID)
+    var video = try #require(atts.first(where: { $0.kind == "video" }))
+    #expect(video.status == "present")
+    #expect(video.size == 100)
+
+    // 微信清理了本地源视频；已归档的视频仍应保持 present，不能被重试降级成 missing
+    try FileManager.default.removeItem(at: mp4)
+    let report = try fixture.sync()
+    #expect(report.attachmentsRecovered == 0)
+    atts = try store.attachments(messageID: msgID)
+    video = try #require(atts.first(where: { $0.kind == "video" }))
+    #expect(video.status == "present")
+    #expect(video.size == 100)
+    #expect(try Data(contentsOf: store.media.url(for: try #require(video.storedRelPath))) == partial)
+}
+
+@Test func retryMissingVideoRestoresAndAddsThumbnailExtra() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let xml = "<videomsg length=\"47\" playlength=\"5\" md5=\"11112222333344445555666677778888\" cdnthumblength=\"7\"/>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 43, sortSeq: 1000, createTime: 1000, content: xml)
+    var report = try fixture.sync()
+    #expect(report.attachmentsMissing == 1)
+
+    let videoDir = fixture.accountDir.appendingPathComponent("msg/video/2026-01", isDirectory: true)
+    try FileManager.default.createDirectory(at: videoDir, withIntermediateDirectories: true)
+    let videoData = Data(repeating: 0x46, count: 47)
+    try videoData.write(to: videoDir.appendingPathComponent("clip.mp4"))
+    let thumbData = Data([0xFF, 0xD8, 0xFF, 0xE0, 9, 9, 9])
+    try thumbData.write(to: videoDir.appendingPathComponent("clip.jpg"))
+
+    report = try fixture.sync()
+    #expect(report.attachmentsRecovered == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let atts = try store.attachments(messageID: msgID)
+    let video = try #require(atts.first(where: { $0.kind == "video" }))
+    #expect(video.status == "present")
+    let thumb = try #require(atts.first(where: { $0.role == "thumb" && $0.kind == "image" }))
+    #expect(thumb.status == "present")
+    #expect(try Data(contentsOf: store.media.url(for: try #require(thumb.storedRelPath))) == thumbData)
+}
+
+@Test func videoThumbnailRepairedWhenStoredFileLost() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let videoDir = fixture.accountDir.appendingPathComponent("msg/video/2026-01", isDirectory: true)
+    try FileManager.default.createDirectory(at: videoDir, withIntermediateDirectories: true)
+    let videoData = Data(repeating: 0x46, count: 47)
+    try videoData.write(to: videoDir.appendingPathComponent("clip.mp4"))
+    let thumbData = Data([0xFF, 0xD8, 0xFF, 0xE0, 9, 9, 9])
+    try thumbData.write(to: videoDir.appendingPathComponent("clip.jpg"))
+    let xml = "<videomsg length=\"47\" playlength=\"5\" md5=\"11112222333344445555666677778888\" cdnthumblength=\"7\"/>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: 43, sortSeq: 1000, createTime: 1000, content: xml)
+
+    _ = try fixture.sync()
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    var thumb = try #require(try store.attachments(messageID: msgID).first(where: { $0.role == "thumb" && $0.kind == "image" }))
+    #expect(thumb.status == "present")
+    let thumbURL = store.media.url(for: try #require(thumb.storedRelPath))
+    #expect(FileManager.default.fileExists(atPath: thumbURL.path))
+    try FileManager.default.removeItem(at: thumbURL)
+
+    let report = try fixture.sync()
+    #expect(report.attachmentsRecovered >= 1)
+    thumb = try #require(try store.attachments(messageID: msgID).first(where: { $0.role == "thumb" && $0.kind == "image" }))
+    #expect(thumb.status == "present")
+    #expect(try Data(contentsOf: store.media.url(for: try #require(thumb.storedRelPath))) == thumbData)
+}
+
+@Test func fileMatchingRejectsSameNameDifferentSize() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addSession(username: friend, lastTS: 1000, sortTS: 1000)
+    let fileDir = fixture.accountDir.appendingPathComponent("msg/file/2026-01", isDirectory: true)
+    try FileManager.default.createDirectory(at: fileDir, withIntermediateDirectories: true)
+    // 同名但大小不同的旧文件：不能仅凭文件名匹配
+    try Data("old".utf8).write(to: fileDir.appendingPathComponent("report.txt"))
+    let xml = "<msg><appmsg><title>report.txt</title><type>6</type><appattach><totallen>16</totallen><attachid>@cdn_x</attachid><fileext>txt</fileext></appattach><md5>nomatchmd5</md5></appmsg></msg>"
+    try fixture.insertMessage(username: friend, localID: 1, rawType: (6 << 32) | 49, sortSeq: 1000, content: xml)
+    let report = try fixture.sync()
+    #expect(report.attachmentsStored == 0)
+    #expect(report.attachmentsMissing == 1)
+}
+
+@Test func voiceFallbackFiltersByChatNameID() throws {
+    let fixture = try SyncFixture()
+    defer { fixture.cleanup() }
+    let friend = "wxid_friend"
+    let other = "wxid_other"
+    try fixture.addContact(username: friend, nick: "好友")
+    try fixture.addContact(username: other, nick: "另一人")
+    try fixture.addSession(username: friend, lastTS: 5000, sortTS: 5000)
+    let mediaDB = try SQLiteDatabase(path: fixture.dbRoot.appendingPathComponent("message/media_0.db"))
+    try mediaDB.executeScript("""
+    CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY);
+    CREATE TABLE VoiceInfo(chat_name_id INTEGER, create_time INTEGER, local_id INTEGER, svr_id INTEGER, voice_data BLOB, data_index TEXT DEFAULT '0');
+    """)
+    try mediaDB.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, ?)", [.text(friend)])
+    try mediaDB.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (2, ?)", [.text(other)])
+    // 两个会话同一秒、同一 local_id：旧实现 LIMIT 1 可能取到 other 的 svr_id
+    try mediaDB.execute("INSERT INTO VoiceInfo(chat_name_id, create_time, local_id, svr_id, voice_data) VALUES (2, 5000, 7, 222222, ?)", [.blob(Data("SILK".utf8))])
+    try mediaDB.execute("INSERT INTO VoiceInfo(chat_name_id, create_time, local_id, svr_id, voice_data) VALUES (1, 5000, 7, 111111, ?)", [.blob(Data("SILK".utf8))])
+    mediaDB.close()
+
+    let voiceXML = #"<msg><voicemsg voicelength="1500" length="100"/></msg>"#
+    try fixture.insertMessage(username: friend, localID: 7, serverID: 999, rawType: 34, sortSeq: 5000, createTime: 5000, content: voiceXML)
+    let script = fixture.root.appendingPathComponent("fake-voice-chat-filter.sh")
+    let body = """
+    #!/bin/sh
+    svr=""; out=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -o) shift; out="$1" ;;
+        --media-dir) shift ;;
+        *) svr="$1" ;;
+      esac
+      shift
+    done
+    [ "$svr" = "111111" ] || exit 1
+    printf 'ID3FAKEAUDIO' > "$out"
+    exit 0
+    """
+    try body.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    let fakeCli = WxCliTool(executable: script)!
+
+    let report = try fixture.sync(wxCli: fakeCli)
+    #expect(report.attachmentsStored == 1)
+    let store = try ArchiveStore(accountID: fixture.accountID, accountDirectory: fixture.archiveDir)
+    defer { store.db.close() }
+    let convID = try #require(try store.conversation(username: friend)?.id)
+    let msgID = try #require(try store.allMessages(conversationID: convID).first?.id)
+    let att = try #require(try store.attachments(messageID: msgID).first)
+    #expect(att.status == "present")
+    #expect(att.sourceRelPath == "voice:111111")
+}
+
+@Test func imageMimeSniffDoesNotTreatMP4FtypAsHEIC() {
+    var mp4 = Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8)
+    mp4.append(contentsOf: [0, 0, 0, 0])
+    #expect(MediaResolver.sniffImageMime(data: mp4) == nil)
+    var heic = Data([0, 0, 0, 0x18]) + Data("ftypheic".utf8)
+    heic.append(contentsOf: [0, 0, 0, 0])
+    #expect(MediaResolver.sniffImageMime(data: heic) == "image/heic")
+}
+
+@Test func postProcessorDoesNotStarveLaterImagesWhenFirstHasNoText() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fig-ocr-starvation-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    // 1x1 白色 PNG，无文字
+    let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3T7wAAAABJRU5ErkJggg=="
+    let png = try #require(Data(base64Encoded: pngBase64))
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    defer { store.db.close() }
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+    for i in 1...2 {
+        let stored = try store.media.storeData(png, ext: "png")
+        let att = Attachment(role: "main", kind: "image", sha256: stored.sha256, storedRelPath: stored.relativePath, size: stored.size, mime: "image/png", status: "present")
+        let raw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: Int64(i), serverID: String(i), sortSeq: Int64(i * 1000), createTime: Int64(i), rawType: 3, contentHash: "h\(i)")
+        let (sid, _) = try store.upsertSourceMessage(conversationID: convID, raw: raw)
+        _ = try store.upsertMessage(conversationID: convID, sourceMessageID: sid, raw: raw, decoded: DecodedMessage(category: "image", typeBase: 3, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [att]))
+    }
+    _ = PostProcessor.run(store: store, voiceEnabled: false, ocrEnabled: true, limit: 1)
+    _ = PostProcessor.run(store: store, voiceEnabled: false, ocrEnabled: true, limit: 1)
+    let attempted = try store.db.query("SELECT ocr_attempts FROM attachment ORDER BY id ASC").map { $0.int64(0) }
+    #expect(attempted.count == 2)
+    #expect(attempted.allSatisfy { $0 >= 1 })
+}

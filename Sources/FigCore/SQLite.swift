@@ -104,6 +104,12 @@ public final class SQLiteDatabase: @unchecked Sendable {
             }
         }
         if !readOnly {
+            // WAL + NORMAL：大幅降低同步/后处理逐条提交时的 fsync 开销，且保持崩溃一致性。
+            _ = try? execute("PRAGMA journal_mode = WAL")
+            _ = try? execute("PRAGMA synchronous = NORMAL")
+            _ = try? execute("PRAGMA temp_store = MEMORY")
+            _ = try? execute("PRAGMA cache_size = -20000")
+            _ = try? execute("PRAGMA wal_autocheckpoint = 1000")
             try execute("PRAGMA foreign_keys = ON")
         }
     }

@@ -62,7 +62,8 @@ public final class MediaStore: Sendable {
         return StoredMedia(sha256: hash, relativePath: rel, size: Int64(data.count))
     }
 
-    /// 流式复制文件到 CAS，避免大文件整体读入内存。
+    /// 流式/克隆复制文件到 CAS，避免大文件整体读入内存。
+    /// 同一卷上优先使用 APFS clone（copyItem 内部走 clonefile），目标已存在时不会做无谓的数据写盘。
     public func storeFile(at source: URL, ext: String? = nil) throws -> StoredMedia {
         let fm = FileManager.default
         guard fm.fileExists(atPath: source.path) else {
@@ -72,28 +73,34 @@ public final class MediaStore: Sendable {
         let tmpDir = mediaDirectory.appendingPathComponent(".incoming", isDirectory: true)
         try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         let tmp = tmpDir.appendingPathComponent("\(UUID().uuidString).part")
-        fm.createFile(atPath: tmp.path, contents: nil)
-        var hasher = SHA256()
-        var total: Int64 = 0
         do {
-            let input = try FileHandle(forReadingFrom: source)
-            defer { try? input.close() }
-            let output = try FileHandle(forWritingTo: tmp)
-            defer { try? output.close() }
-            while true {
-                let chunk = try input.read(upToCount: 1024 * 1024) ?? Data()
-                if chunk.isEmpty { break }
-                hasher.update(data: chunk)
-                try output.write(contentsOf: chunk)
-                total += Int64(chunk.count)
+            var copied = false
+            do {
+                try fm.copyItem(at: source, to: tmp)
+                copied = true
+            } catch {
+                copied = false
             }
-            let hash = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            if !copied {
+                // 跨卷/特殊文件回退到流式复制
+                fm.createFile(atPath: tmp.path, contents: nil)
+                let input = try FileHandle(forReadingFrom: source)
+                defer { try? input.close() }
+                let output = try FileHandle(forWritingTo: tmp)
+                defer { try? output.close() }
+                while true {
+                    let chunk = try input.read(upToCount: 1024 * 1024) ?? Data()
+                    if chunk.isEmpty { break }
+                    try output.write(contentsOf: chunk)
+                }
+            }
+            let hashed = try Self.hashFile(at: tmp)
             let extToUse = ext ?? source.pathExtension
-            let rel = Self.relativePath(hash: hash, ext: extToUse)
+            let rel = Self.relativePath(hash: hashed.sha256, ext: extToUse)
             let destination = url(for: rel)
             try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             let existingSize = ((try? fm.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber)?.int64Value ?? -1
-            if fm.fileExists(atPath: destination.path), existingSize == total {
+            if fm.fileExists(atPath: destination.path), existingSize == hashed.size {
                 try? fm.removeItem(at: tmp)
             } else {
                 if fm.fileExists(atPath: destination.path) {
@@ -101,11 +108,26 @@ public final class MediaStore: Sendable {
                 }
                 try fm.moveItem(at: tmp, to: destination)
             }
-            return StoredMedia(sha256: hash, relativePath: rel, size: total)
+            return StoredMedia(sha256: hashed.sha256, relativePath: rel, size: hashed.size)
         } catch {
             try? fm.removeItem(at: tmp)
             throw FigError.io("复制媒体失败: \(error.localizedDescription)")
         }
+    }
+
+    private static func hashFile(at url: URL) throws -> (sha256: String, size: Int64) {
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        var hasher = SHA256()
+        var total: Int64 = 0
+        while true {
+            let chunk = try input.read(upToCount: 1024 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+            total += Int64(chunk.count)
+        }
+        let hash = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return (hash, total)
     }
 
     public static func relativePath(hash: String, ext: String) -> String {
