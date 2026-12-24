@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import FigCore
 
@@ -9,7 +10,36 @@ public enum ZipVerifier {
             throw FigError.cloud("无法读取压缩包：\(error.localizedDescription)")
         }
         defer { try? handle.close() }
+        return try verify(handle: handle)
+    }
+
+    /// 单次顺序读取同时计算整包 SHA256 并完成 ZIP 结构校验，避免备份后额外整包读盘。
+    public static func verifyAndHash(url: URL) throws -> (entries: Int, sha256: String) {
+        let handle: FileHandle
+        do { handle = try FileHandle(forReadingFrom: url) } catch {
+            throw FigError.cloud("无法读取压缩包：\(error.localizedDescription)")
+        }
+        defer { try? handle.close() }
         let fileSize = (try? handle.seekToEnd()) ?? 0
+        guard fileSize >= 22 else { throw FigError.cloud("ZIP 文件过小") }
+        try handle.seek(toOffset: 0)
+        var hasher = SHA256()
+        var remaining = fileSize
+        while remaining > 0 {
+            let toRead = Int(min(remaining, 1024 * 1024))
+            let chunk = try handle.read(upToCount: toRead) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+            remaining -= UInt64(chunk.count)
+            if chunk.count < toRead { break }
+        }
+        let sha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let entries = try verify(handle: handle, fileSize: fileSize)
+        return (entries, sha)
+    }
+
+    private static func verify(handle: FileHandle, fileSize: UInt64? = nil) throws -> Int {
+        let fileSize = fileSize ?? ((try? handle.seekToEnd()) ?? 0)
         guard fileSize >= 22 else { throw FigError.cloud("ZIP 文件过小") }
         let tailSize = min(fileSize, 65557)
         try handle.seek(toOffset: fileSize - tailSize)

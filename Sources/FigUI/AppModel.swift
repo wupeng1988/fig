@@ -21,6 +21,15 @@ public final class AppModel: ObservableObject {
     public private(set) var wxCli: WxCliTool?
     public private(set) var store: ArchiveStore?
     private var sessionPasswords: [String: String] = [:]
+    private var conversationsGeneration = 0
+    private var messagesGeneration = 0
+    private var searchGeneration = 0
+
+    private func invalidateBackgroundLoads() {
+        conversationsGeneration += 1
+        messagesGeneration += 1
+        searchGeneration += 1
+    }
 
     // 账号
     @Published public var accounts: [AccountInfo] = []
@@ -455,6 +464,7 @@ public final class AppModel: ObservableObject {
 
     public func openSelectedAccount() {
         guard let config, !selectedAccountID.isEmpty else { return }
+        invalidateBackgroundLoads()
         store?.db.close()
         store = nil
         needsPassword = false
@@ -552,20 +562,34 @@ public final class AppModel: ObservableObject {
     public func loadConversations() {
         guard let store else {
             conversations = []
+            messages = []
             return
         }
-        do {
-            conversations = try store.conversations()
-            if let id = selectedConversationID, conversations.contains(where: { $0.id == id }) {
-                loadMessages(conversationID: id, reset: true)
-            } else if let first = conversations.first {
-                selectConversation(first.id)
-            } else {
-                selectedConversationID = nil
-                messages = []
+        conversationsGeneration += 1
+        let gen = conversationsGeneration
+        let preferredID = selectedConversationID
+        Task.detached(priority: .userInitiated) {
+            do {
+                let loaded = try store.conversations()
+                await MainActor.run { [weak self] in
+                    guard let self, self.conversationsGeneration == gen else { return }
+                    self.conversations = loaded
+                    if let preferredID, loaded.contains(where: { $0.id == preferredID }) {
+                        self.loadMessages(conversationID: preferredID, reset: true)
+                    } else if let first = loaded.first {
+                        self.selectConversation(first.id)
+                    } else {
+                        self.selectedConversationID = nil
+                        self.messages = []
+                        self.hasMoreOlder = false
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.conversationsGeneration == gen else { return }
+                    self.presentError("读取会话列表失败：\(error.localizedDescription)")
+                }
             }
-        } catch {
-            presentError("读取会话列表失败：\(error.localizedDescription)")
         }
     }
 
@@ -576,34 +600,59 @@ public final class AppModel: ObservableObject {
             showingOfficialGroup = isOfficialAccount(conv)
         }
         guard let id else {
+            messagesGeneration += 1
             messages = []
+            hasMoreOlder = false
             return
         }
+        messages = []
+        hasMoreOlder = false
         loadMessages(conversationID: id, reset: true)
     }
 
     public func loadMessages(conversationID: Int64, reset: Bool) {
         guard let store else { return }
-        do {
-            if reset {
-                messages = try store.messages(conversationID: conversationID, limit: 200)
-                hasMoreOlder = messages.count >= 200
-            } else {
-                guard let first = messages.first else { return }
-                let older = try store.messages(
-                    conversationID: conversationID, limit: 200,
-                    beforeSortSeq: first.sortSeq, beforeLocalID: first.localId
-                )
-                if older.isEmpty {
-                    hasMoreOlder = false
+        messagesGeneration += 1
+        let gen = messagesGeneration
+        let firstCursor: (sortSeq: Int64, localID: Int64)? = reset ? nil : messages.first.map { ($0.sortSeq, $0.localId) }
+        if reset {
+            // 清理与新会话无关的旧消息，避免异步加载期间显示上一会话内容
+            if selectedConversationID != conversationID || messages.first?.conversationId != conversationID {
+                messages = []
+            }
+        }
+        Task.detached(priority: .userInitiated) {
+            do {
+                if reset {
+                    let loaded = try store.messages(conversationID: conversationID, limit: 200)
+                    await MainActor.run { [weak self] in
+                        guard let self, self.messagesGeneration == gen, self.selectedConversationID == conversationID else { return }
+                        self.messages = loaded
+                        self.hasMoreOlder = loaded.count >= 200
+                    }
                 } else {
-                    let existing = Set(messages.map(\.id))
-                    messages = older.filter { !existing.contains($0.id) } + messages
-                    hasMoreOlder = older.count >= 200
+                    guard let firstCursor else { return }
+                    let older = try store.messages(
+                        conversationID: conversationID, limit: 200,
+                        beforeSortSeq: firstCursor.sortSeq, beforeLocalID: firstCursor.localID
+                    )
+                    await MainActor.run { [weak self] in
+                        guard let self, self.messagesGeneration == gen, self.selectedConversationID == conversationID else { return }
+                        if older.isEmpty {
+                            self.hasMoreOlder = false
+                        } else {
+                            let existing = Set(self.messages.map(\.id))
+                            self.messages = older.filter { !existing.contains($0.id) } + self.messages
+                            self.hasMoreOlder = older.count >= 200
+                        }
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.messagesGeneration == gen else { return }
+                    self.presentError("读取消息失败：\(error.localizedDescription)")
                 }
             }
-        } catch {
-            presentError("读取消息失败：\(error.localizedDescription)")
         }
     }
 
@@ -625,13 +674,8 @@ public final class AppModel: ObservableObject {
     }
 
     public func refreshCurrentConversation() {
-        guard let store, let id = selectedConversationID else { return }
-        do {
-            conversations = try store.conversations()
-            messages = try store.messages(conversationID: id, limit: 200)
-        } catch {
-            presentError(error.localizedDescription)
-        }
+        guard store != nil, selectedConversationID != nil else { return }
+        loadConversations()
     }
 
     // MARK: - Search
@@ -639,18 +683,29 @@ public final class AppModel: ObservableObject {
     public func performSearch() {
         guard let store else { return }
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchGeneration += 1
+        let gen = searchGeneration
         guard !q.isEmpty else {
             searchResults = []
             showSearchResults = false
             return
         }
-        do {
-            let scope = searchInCurrentConversation ? selectedConversationID : nil
-            let category = searchCategory == "all" ? nil : searchCategory
-            searchResults = try store.search(query: q, conversationID: scope, category: category, limit: 200)
-            showSearchResults = true
-        } catch {
-            presentError("搜索失败：\(error.localizedDescription)")
+        let scope = searchInCurrentConversation ? selectedConversationID : nil
+        let category = searchCategory == "all" ? nil : searchCategory
+        Task.detached(priority: .userInitiated) {
+            do {
+                let hits = try store.search(query: q, conversationID: scope, category: category, limit: 200)
+                await MainActor.run { [weak self] in
+                    guard let self, self.searchGeneration == gen else { return }
+                    self.searchResults = hits
+                    self.showSearchResults = true
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.searchGeneration == gen else { return }
+                    self.presentError("搜索失败：\(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -666,20 +721,37 @@ public final class AppModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if self?.highlightedMessageID == hit.messageID { self?.highlightedMessageID = nil }
         }
-        do {
-            if let target = try store.message(id: hit.messageID) {
-                messages = try store.messages(
-                    conversationID: hit.conversationID,
-                    aroundSortSeq: target.sortSeq, aroundLocalID: target.localId,
-                    beforeCount: 80, afterCount: 80
-                )
-                hasMoreOlder = true
-                scrollToMessageID = hit.messageID
-            } else {
-                loadMessages(conversationID: hit.conversationID, reset: true)
+        messagesGeneration += 1
+        let gen = messagesGeneration
+        messages = []
+        let conversationID = hit.conversationID
+        let messageID = hit.messageID
+        Task.detached(priority: .userInitiated) {
+            do {
+                if let target = try store.message(id: messageID) {
+                    let loaded = try store.messages(
+                        conversationID: conversationID,
+                        aroundSortSeq: target.sortSeq, aroundLocalID: target.localId,
+                        beforeCount: 80, afterCount: 80
+                    )
+                    await MainActor.run { [weak self] in
+                        guard let self, self.messagesGeneration == gen, self.selectedConversationID == conversationID else { return }
+                        self.messages = loaded
+                        self.hasMoreOlder = true
+                        self.scrollToMessageID = messageID
+                    }
+                } else {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.messagesGeneration == gen, self.selectedConversationID == conversationID else { return }
+                        self.loadMessages(conversationID: conversationID, reset: true)
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.messagesGeneration == gen else { return }
+                    self.presentError("跳转消息失败：\(error.localizedDescription)")
+                }
             }
-        } catch {
-            presentError("跳转消息失败：\(error.localizedDescription)")
         }
     }
 
@@ -1273,15 +1345,20 @@ public final class AppModel: ObservableObject {
 
     // MARK: - Avatars & sender names
 
-    private static let avatarCache = NSCache<NSString, NSImage>()
+    private static let avatarCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 500
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
 
     public func avatarImage(sha: String?) -> NSImage? {
         guard let sha, !sha.isEmpty, let store else { return nil }
         let key = sha as NSString
         if let cached = Self.avatarCache.object(forKey: key) { return cached }
         let url = store.media.url(for: MediaStore.relativePath(hash: sha, ext: "jpg"))
-        guard let image = NSImage(contentsOf: url) else { return nil }
-        Self.avatarCache.setObject(image, forKey: key)
+        guard let image = FigImageLoader.loadDownsampled(url: url, maxPixel: 128) else { return nil }
+        Self.avatarCache.setObject(image, forKey: key, cost: 128 * 128 * 4)
         return image
     }
 
@@ -1376,6 +1453,10 @@ public final class AppModel: ObservableObject {
     }
 
     public func cleanupOrphanMedia() {
+        guard !isBusy, !isBackingUp else {
+            presentError("当前有同步或备份任务正在进行，请等待任务结束后再清理媒体。")
+            return
+        }
         guard let store else {
             presentError("当前账号数据尚未打开。")
             return
@@ -1435,39 +1516,51 @@ public final class AppModel: ObservableObject {
         conversationID: Int64? = nil,
         attachmentKind: String = "image"
     ) {
-        var entries: [PreviewImageEntry] = []
-        var startIndex = 0
-        if let store, let conversationID {
-            let rows = (try? store.attachments(
-                conversationID: conversationID,
-                kind: attachmentKind,
-                limit: 5000,
-                offset: 0
-            )) ?? []
-            // store.attachments 按时间倒序返回；图片浏览器按时间正序展示，上一张/下一张更符合阅读顺序
-            for item in rows.reversed() {
-                let att = item.attachment
-                guard att.status == "present" || att.status == "thumb",
-                      let rel = att.storedRelPath else { continue }
-                entries.append(PreviewImageEntry(url: store.media.url(for: rel), title: title))
+        let fallbackEntries = [PreviewImageEntry(url: url, title: title)]
+        guard let store, let conversationID else {
+            PreviewWindowManager.shared.showImageGallery(entries: fallbackEntries, startIndex: 0, windowTitle: title)
+            return
+        }
+        let targetPath = url.standardizedFileURL.path
+        let kind = attachmentKind
+        Task.detached(priority: .userInitiated) {
+            // 分页加载整个会话的该类型附件（排除视频缩略图 role=thumb），按时间正序构建图库
+            let pageSize = 1000
+            let maxItems = 20000
+            var ascending: [PreviewImageEntry] = []
+            var offset = 0
+            while offset < maxItems {
+                let page = (try? store.attachments(
+                    conversationID: conversationID, kind: kind,
+                    limit: pageSize, offset: offset, excludeRole: "thumb"
+                )) ?? []
+                if page.isEmpty { break }
+                var pageEntries: [PreviewImageEntry] = []
+                for item in page {
+                    let att = item.attachment
+                    guard att.status == "present" || att.status == "thumb",
+                          let rel = att.storedRelPath, !rel.isEmpty else { continue }
+                    pageEntries.append(PreviewImageEntry(url: store.media.url(for: rel), title: title))
+                }
+                // page 是 create_time DESC，反转后与已有旧页拼接得到时间正序
+                ascending.insert(contentsOf: pageEntries.reversed(), at: 0)
+                offset += page.count
+                if page.count < pageSize { break }
             }
-            let targetPath = url.standardizedFileURL.path
-            if let found = entries.firstIndex(where: { $0.url.standardizedFileURL.path == targetPath }) {
-                startIndex = found
-            } else {
+            var entries = ascending
+            var startIndex = entries.firstIndex(where: { $0.url.standardizedFileURL.path == targetPath }) ?? -1
+            if startIndex < 0 {
                 entries.insert(PreviewImageEntry(url: url, title: title), at: 0)
                 startIndex = 0
             }
+            let finalEntries = entries
+            let finalStartIndex = startIndex
+            await MainActor.run {
+                PreviewWindowManager.shared.showImageGallery(
+                    entries: finalEntries, startIndex: finalStartIndex, windowTitle: title
+                )
+            }
         }
-        if entries.isEmpty {
-            entries = [PreviewImageEntry(url: url, title: title)]
-            startIndex = 0
-        }
-        PreviewWindowManager.shared.showImageGallery(
-            entries: entries,
-            startIndex: startIndex,
-            windowTitle: title
-        )
     }
 
     public func showVideoPreview(url: URL) {

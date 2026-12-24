@@ -34,7 +34,57 @@ struct AvatarView: View {
 }
 
 private final class BubbleImageCache {
-    static let shared = NSCache<NSString, NSImage>()
+    static let shared: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 400
+        cache.totalCostLimit = 192 * 1024 * 1024
+        return cache
+    }()
+}
+
+private final class VideoThumbCache {
+    static let shared: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 300
+        cache.totalCostLimit = 96 * 1024 * 1024
+        return cache
+    }()
+}
+
+private struct VideoThumbView: View {
+    let url: URL
+    @State private var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Color.clear.overlay(
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                )
+            } else {
+                Color.black.opacity(0.15)
+            }
+        }
+        .frame(width: 300, height: 180)
+        .clipped()
+        .task(id: url.path) {
+            let key = ("video:" + url.path) as NSString
+            if let cached = VideoThumbCache.shared.object(forKey: key) {
+                image = cached
+                return
+            }
+            let loaded = await Task.detached(priority: .utility) {
+                FigImageLoader.loadDownsampled(url: url, maxPixel: 640)
+            }.value
+            if let loaded {
+                let cost = Int(max(1, loaded.size.width * loaded.size.height * 4))
+                VideoThumbCache.shared.setObject(loaded, forKey: key, cost: cost)
+                image = loaded
+            }
+        }
+    }
 }
 
 private struct BubbleImageView: View {
@@ -71,9 +121,12 @@ private struct BubbleImageView: View {
                 image = cached
                 return
             }
-            let loaded = await Task.detached(priority: .utility) { NSImage(contentsOf: url) }.value
+            let loaded = await Task.detached(priority: .utility) {
+                FigImageLoader.loadDownsampled(url: url, maxPixel: 640)
+            }.value
             if let loaded {
-                BubbleImageCache.shared.setObject(loaded, forKey: key)
+                let cost = Int(max(1, loaded.size.width * loaded.size.height * 4))
+                BubbleImageCache.shared.setObject(loaded, forKey: key, cost: cost)
                 image = loaded
             } else {
                 failed = true
@@ -307,16 +360,8 @@ struct MessageBubbleView: View {
                     model.showVideoPreview(url: url)
                 } label: {
                     ZStack {
-                        if let thumb = message.attachments.first(where: { $0.role == "thumb" && $0.status == "present" && $0.storedRelPath != nil }), let thumbURL = mediaURL(thumb), let image = NSImage(contentsOf: thumbURL) {
-                            Color.clear
-                                .frame(width: 300, height: 180)
-                                .overlay(
-                                    Image(nsImage: image)
-                                        .resizable()
-                                        .scaledToFill()
-                                )
-                                .clipped()
-                                .contentShape(Rectangle())
+                        if let thumb = message.attachments.first(where: { $0.role == "thumb" && $0.status == "present" && $0.storedRelPath != nil }), let thumbURL = mediaURL(thumb) {
+                            VideoThumbView(url: thumbURL)
                         } else {
                             RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.15)).frame(width: 300, height: 180)
                         }

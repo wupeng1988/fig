@@ -181,13 +181,6 @@ public final class HTMLExporter {
         var processed = 0
 
         for conversation in conversations {
-            let allMessages = try store.allMessages(conversationID: conversation.id)
-            let messages = allMessages.filter { message in
-                if let start = options.startTimestamp, message.createTime > 0, message.createTime < start { return false }
-                if let end = options.endTimestamp, message.createTime > 0, message.createTime > end { return false }
-                return true
-            }
-            totalMessages += messages.count
             let slug = Self.slug(for: conversation)
             let convDir = outputDirectory.appendingPathComponent("conv/\(slug)", isDirectory: true)
             try fm.createDirectory(at: convDir, withIntermediateDirectories: true)
@@ -229,30 +222,49 @@ public final class HTMLExporter {
                 pagePeriod = ""
             }
 
-            for message in messages {
-                processed += 1
-                if processed % 50 == 0 {
-                    progress(processed, max(totalCount, 1), "正在渲染：\(conversation.displayName)")
+            // 分块流式读取消息，避免把超大单会话全部消息与附件一次载入内存
+            var lastSortSeq: Int64?
+            var lastLocalID: Int64 = 0
+            let chunkSize = 500
+            while true {
+                let chunk = try store.messagesAscending(
+                    conversationID: conversation.id,
+                    afterSortSeq: lastSortSeq,
+                    afterLocalID: lastLocalID,
+                    limit: chunkSize
+                )
+                if chunk.isEmpty { break }
+                for message in chunk {
+                    lastSortSeq = message.sortSeq
+                    lastLocalID = message.localId
+                    if let start = options.startTimestamp, message.createTime > 0, message.createTime < start { continue }
+                    if let end = options.endTimestamp, message.createTime > 0, message.createTime > end { continue }
+                    totalMessages += 1
+                    processed += 1
+                    if processed % 50 == 0 {
+                        progress(processed, max(totalCount, 1), "正在渲染：\(conversation.displayName)")
+                    }
+                    let rendered = try renderMessage(message, conversation: conversation, state: &state, rootPrefix: "../../")
+                    let dayKey = Self.dayKey(message.createTime)
+                    var html = rendered.html
+                    if dayKey != lastDayKey {
+                        html = Self.dateDividerHTML(message.createTime) + "\n" + html
+                        lastDayKey = dayKey
+                    }
+                    let item = RenderedItem(message: message, html: html, rendered: rendered)
+                    let itemSize = Data(html.utf8).count + 16
+                    let periodKey = Self.periodKey(dayKey, mode: options.pageBreakMode)
+                    let dateBoundary = options.pageBreakMode != .messageCount && !pageBuffer.isEmpty && periodKey != pagePeriod
+                    let countReached = pageBuffer.count >= maxMessages
+                    let sizeReached = options.pageSizeLimitBytes.map { pageBufferSize + itemSize > $0 } ?? false
+                    if !pageBuffer.isEmpty && (countReached || sizeReached || dateBoundary) {
+                        try flushCurrentPage()
+                    }
+                    if pageBuffer.isEmpty { pagePeriod = periodKey }
+                    pageBuffer.append(item)
+                    pageBufferSize += itemSize
                 }
-                let rendered = try renderMessage(message, conversation: conversation, state: &state, rootPrefix: "../../")
-                let dayKey = Self.dayKey(message.createTime)
-                var html = rendered.html
-                if dayKey != lastDayKey {
-                    html = Self.dateDividerHTML(message.createTime) + "\n" + html
-                    lastDayKey = dayKey
-                }
-                let item = RenderedItem(message: message, html: html, rendered: rendered)
-                let itemSize = Data(html.utf8).count + 16
-                let periodKey = Self.periodKey(dayKey, mode: options.pageBreakMode)
-                let dateBoundary = options.pageBreakMode != .messageCount && !pageBuffer.isEmpty && periodKey != pagePeriod
-                let countReached = pageBuffer.count >= maxMessages
-                let sizeReached = options.pageSizeLimitBytes.map { pageBufferSize + itemSize > $0 } ?? false
-                if !pageBuffer.isEmpty && (countReached || sizeReached || dateBoundary) {
-                    try flushCurrentPage()
-                }
-                if pageBuffer.isEmpty { pagePeriod = periodKey }
-                pageBuffer.append(item)
-                pageBufferSize += itemSize
+                if chunk.count < chunkSize { break }
             }
             if !pageBuffer.isEmpty {
                 try flushCurrentPage()
@@ -605,11 +617,26 @@ public final class HTMLExporter {
             return "<div class=\"missing\">[图片不可用]</div>"
         }
         let url = store.media.url(for: attachment.storedRelPath!)
+        let key = (attachment.sha256?.isEmpty == false ? attachment.sha256! : url.path) + ":image"
+        // 缓存命中时不再读取/解码原图（同一图片在多条消息/多处出现时收益明显）
+        if state.options.embedImages {
+            if let cached = state.embeddedImageCache[key] {
+                return embeddedImageHTML(
+                    cached, alt: "图片", cssClass: "msg-image",
+                    attachmentWidth: attachment.width, attachmentHeight: attachment.height
+                )
+            }
+        } else if let paths = state.imagePathCache[key] {
+            return externalImageHTML(
+                paths, alt: "图片", cssClass: "msg-image",
+                attachmentWidth: attachment.width, attachmentHeight: attachment.height,
+                downloadable: true, rootPrefix: rootPrefix
+            )
+        }
         guard let data = try? Data(contentsOf: url) else {
             return "<div class=\"missing\">[图片不可用]</div>"
         }
         let detected = Self.sniffImageMime(data) ?? (attachment.mime.hasPrefix("image/") ? attachment.mime : "image/jpeg")
-        let key = (attachment.sha256?.isEmpty == false ? attachment.sha256! : url.path) + ":image"
         return imageElement(
             data: data,
             mime: detected,
@@ -627,12 +654,28 @@ public final class HTMLExporter {
 
     private func renderSticker(_ message: StoredMessage, state: inout ExportState, rootPrefix: String) -> String {
         guard state.options.includeMedia, state.options.includeImages else { return "<div class=\"missing\">[动画表情未导出]</div>" }
-        guard let attachment = message.attachments.first(where: { $0.kind == "sticker" && ($0.status == "present" || $0.status == "thumb") && $0.storedRelPath != nil }),
-              let data = try? Data(contentsOf: store.media.url(for: attachment.storedRelPath!)) else {
+        guard let attachment = message.attachments.first(where: { $0.kind == "sticker" && ($0.status == "present" || $0.status == "thumb") && $0.storedRelPath != nil }) else {
+            return "<div class=\"missing\">[动画表情不可用]</div>"
+        }
+        let key = (attachment.sha256?.isEmpty == false ? attachment.sha256! : attachment.storedRelPath!) + ":sticker"
+        if state.options.embedImages {
+            if let cached = state.embeddedImageCache[key] {
+                return embeddedImageHTML(
+                    cached, alt: "动画表情", cssClass: "msg-sticker",
+                    attachmentWidth: attachment.width, attachmentHeight: attachment.height
+                )
+            }
+        } else if let paths = state.imagePathCache[key] {
+            return externalImageHTML(
+                paths, alt: "动画表情", cssClass: "msg-sticker",
+                attachmentWidth: attachment.width, attachmentHeight: attachment.height,
+                downloadable: true, rootPrefix: rootPrefix
+            )
+        }
+        guard let data = try? Data(contentsOf: store.media.url(for: attachment.storedRelPath!)) else {
             return "<div class=\"missing\">[动画表情不可用]</div>"
         }
         let mime = Self.sniffImageMime(data) ?? (attachment.mime.isEmpty ? "image/gif" : attachment.mime)
-        let key = (attachment.sha256?.isEmpty == false ? attachment.sha256! : attachment.storedRelPath!) + ":sticker"
         return imageElement(
             data: data,
             mime: mime,
@@ -675,11 +718,10 @@ public final class HTMLExporter {
                 )
                 state.embeddedImageCache[cacheKey] = embedded
             }
-            var attrs = ""
-            if let w = attachmentWidth ?? embedded.width, let h = attachmentHeight ?? embedded.height, w > 0, h > 0 {
-                attrs = " width=\"\(w)\" height=\"\(h)\""
-            }
-            return "<img loading=\"lazy\" class=\"\(cssClass)\" alt=\"\(Self.escape(alt))\" src=\"data:\(embedded.mime);base64,\(embedded.base64)\"\(attrs)>"
+            return embeddedImageHTML(
+                embedded, alt: alt, cssClass: cssClass,
+                attachmentWidth: attachmentWidth, attachmentHeight: attachmentHeight
+            )
         }
 
         let paths: ImageAssetPaths
@@ -705,13 +747,41 @@ public final class HTMLExporter {
             )
             state.imagePathCache[cacheKey] = paths
         }
+        return externalImageHTML(
+            paths, alt: alt, cssClass: cssClass,
+            attachmentWidth: attachmentWidth, attachmentHeight: attachmentHeight,
+            downloadable: downloadable, rootPrefix: rootPrefix
+        )
+    }
 
+    private func embeddedImageHTML(
+        _ embedded: EmbeddedImage,
+        alt: String,
+        cssClass: String,
+        attachmentWidth: Int?,
+        attachmentHeight: Int?
+    ) -> String {
+        var attrs = ""
+        if let w = attachmentWidth ?? embedded.width, let h = attachmentHeight ?? embedded.height, w > 0, h > 0 {
+            attrs = " width=\"\(w)\" height=\"\(h)\""
+        }
+        return "<img loading=\"lazy\" class=\"\(cssClass)\" alt=\"\(Self.escape(alt))\" src=\"data:\(embedded.mime);base64,\(embedded.base64)\"\(attrs)>"
+    }
+
+    private func externalImageHTML(
+        _ paths: ImageAssetPaths,
+        alt: String,
+        cssClass: String,
+        attachmentWidth: Int?,
+        attachmentHeight: Int?,
+        downloadable: Bool,
+        rootPrefix: String
+    ) -> String {
         let src = rootPrefix + (paths.thumb ?? paths.display)
         var extra = ""
-        if let thumb = paths.thumb {
+        if paths.thumb != nil {
             extra += " data-full=\"\(rootPrefix)\(paths.display)\""
             if downloadable { extra += " data-download=\"\(rootPrefix)\(paths.display)\"" }
-            _ = thumb
         } else if downloadable {
             extra += " data-download=\"\(rootPrefix)\(paths.display)\""
         }

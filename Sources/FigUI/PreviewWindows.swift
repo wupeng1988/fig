@@ -123,6 +123,15 @@ final class PreviewWindowManager {
 
 // MARK: - 图片预览（缩放 + 拖拽平移 + 旋转 + 上一张/下一张）
 
+private final class PreviewImageCache {
+    static let shared: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 6
+        cache.totalCostLimit = 256 * 1024 * 1024
+        return cache
+    }()
+}
+
 private struct ImageGalleryWindowView: View {
     let entries: [PreviewImageEntry]
     let onToggleZoom: () -> Void
@@ -136,6 +145,7 @@ private struct ImageGalleryWindowView: View {
     @State private var offset: CGSize = .zero
     @State private var dragStartOffset: CGSize?
     @State private var viewportSize: CGSize = .zero
+    @State private var loadToken: Int = 0
 
     init(entries: [PreviewImageEntry], initialIndex: Int, onToggleZoom: @escaping () -> Void, onClose: @escaping () -> Void) {
         self.entries = entries
@@ -251,13 +261,49 @@ private struct ImageGalleryWindowView: View {
     private func load(at newIndex: Int) {
         guard entries.indices.contains(newIndex) else { return }
         let url = entries[newIndex].url
-        let loaded = NSImage(contentsOf: url)
-        image = loaded
-        loadFailed = loaded == nil
+        loadToken += 1
+        let token = loadToken
+        image = nil
+        loadFailed = false
         zoom = 1
         rotationDegrees = 0
         offset = .zero
         dragStartOffset = nil
+        let key = ("preview:" + url.path) as NSString
+        if let cached = PreviewImageCache.shared.object(forKey: key) {
+            image = cached
+            preloadNeighbors(of: newIndex)
+            return
+        }
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                FigImageLoader.loadDownsampled(url: url, maxPixel: 4096)
+            }.value
+            guard token == loadToken else { return }
+            if let loaded {
+                let cost = Int(max(1, loaded.size.width * loaded.size.height * 4))
+                PreviewImageCache.shared.setObject(loaded, forKey: key, cost: cost)
+                image = loaded
+            } else {
+                loadFailed = true
+            }
+        }
+        preloadNeighbors(of: newIndex)
+    }
+
+    private func preloadNeighbors(of index: Int) {
+        for delta in [-1, 1] {
+            let neighborIndex = index + delta
+            guard entries.indices.contains(neighborIndex) else { continue }
+            let neighborURL = entries[neighborIndex].url
+            let key = ("preview:" + neighborURL.path) as NSString
+            if PreviewImageCache.shared.object(forKey: key) != nil { continue }
+            Task.detached(priority: .utility) {
+                guard let loaded = FigImageLoader.loadDownsampled(url: neighborURL, maxPixel: 4096) else { return }
+                let cost = Int(max(1, loaded.size.width * loaded.size.height * 4))
+                PreviewImageCache.shared.setObject(loaded, forKey: key, cost: cost)
+            }
+        }
     }
 
     private func setZoom(_ newZoom: CGFloat) {

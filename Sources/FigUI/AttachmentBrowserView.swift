@@ -3,7 +3,12 @@ import FigCore
 import SwiftUI
 
 private final class AttachmentThumbnailCache {
-    static let shared = NSCache<NSString, NSImage>()
+    static let shared: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 500
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
 }
 
 private struct AttachmentThumbnailView: View {
@@ -34,9 +39,12 @@ private struct AttachmentThumbnailView: View {
                 image = cached
                 return
             }
-            let loaded = await Task.detached(priority: .utility) { NSImage(contentsOf: url) }.value
+            let loaded = await Task.detached(priority: .utility) {
+                FigImageLoader.loadDownsampled(url: url, maxPixel: 128)
+            }.value
             if let loaded {
-                AttachmentThumbnailCache.shared.setObject(loaded, forKey: key)
+                let cost = Int(max(1, loaded.size.width * loaded.size.height * 4))
+                AttachmentThumbnailCache.shared.setObject(loaded, forKey: key, cost: cost)
                 image = loaded
             }
         }
