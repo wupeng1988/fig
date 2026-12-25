@@ -264,13 +264,17 @@ public struct FigRootView: View {
                         Text("没有找到匹配的消息").foregroundStyle(.secondary).padding(24)
                     }
                     ForEach(Array(model.searchResults.enumerated()), id: \.offset) { _, hit in
+                        let isActive = model.activeSearchHitMessageID == hit.messageID
                         Button {
                             model.jumpToSearchHit(hit)
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(hit.conversationName).font(.callout).fontWeight(.medium)
-                                    Spacer()
+                                HStack(spacing: 6) {
+                                    Text(hit.conversationName).font(.callout).fontWeight(.medium).lineLimit(1)
+                                    if hit.matchesImageOCR {
+                                        ImageOCRBadge()
+                                    }
+                                    Spacer(minLength: 4)
                                     Text(FigFormat.shortTime(hit.createTime)).font(.caption2).foregroundStyle(.tertiary)
                                 }
                                 Text(hit.snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -278,6 +282,7 @@ public struct FigRootView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(isActive ? Color.accentColor.opacity(0.14) : Color.clear)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -514,14 +519,16 @@ public struct FigRootView: View {
                     }
                 }
             }
-            .onChange(of: model.scrollToMessageID) { _, newValue in
-                guard let id = newValue else { return }
-                DispatchQueue.main.async {
-                    withAnimation { proxy.scrollTo(id, anchor: .center) }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        model.scrollToMessageID = nil
-                    }
+            .task(id: model.scrollToMessageID) {
+                guard let id = model.scrollToMessageID else { return }
+                // 等待目标消息完成布局后再滚动；task(id:) 同时覆盖消息列表刚重建（出现即带目标）的情况。
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(id, anchor: .center)
                 }
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                if model.scrollToMessageID == id { model.scrollToMessageID = nil }
             }
         }
     }
@@ -609,6 +616,24 @@ struct TagView: View {
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
             .background(Capsule().fill(color.opacity(0.14)))
+    }
+}
+
+/// 标记该条搜索结果的匹配文字来自图片 OCR 识别。
+struct ImageOCRBadge: View {
+    var body: some View {
+        HStack(spacing: 2) {
+            Image(systemName: "photo")
+                .font(.system(size: 9, weight: .semibold))
+            Text("图片文字")
+                .font(.system(size: 10, weight: .medium))
+        }
+        .foregroundStyle(.purple)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1)
+        .background(Capsule().fill(Color.purple.opacity(0.14)))
+        .help("匹配文字来自图片 OCR 识别")
+        .accessibilityLabel("匹配文字来自图片 OCR 识别")
     }
 }
 

@@ -14,6 +14,17 @@ private final class SyncCancelToken: @unchecked Sendable {
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+/// 一次搜索结果定位请求：点击左侧搜索结果后，让对应消息背景闪烁提示。
+public struct MessageFlashRequest: Equatable, Sendable {
+    public let messageID: Int64
+    public let token: UUID
+
+    public init(messageID: Int64, token: UUID = UUID()) {
+        self.messageID = messageID
+        self.token = token
+    }
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     public let paths = FigPaths()
@@ -53,9 +64,10 @@ public final class AppModel: ObservableObject {
     @Published public var searchQuery = ""
     @Published public var searchInCurrentConversation = false
     @Published public var searchCategory = "all"
-    @Published public var highlightedMessageID: Int64?
     @Published public var searchResults: [ArchiveStore.SearchHit] = []
     @Published public var showSearchResults = false
+    @Published public var activeSearchHitMessageID: Int64?
+    @Published public var flashRequest: MessageFlashRequest?
 
     // 任务状态
     @Published public var isBusy = false
@@ -688,6 +700,7 @@ public final class AppModel: ObservableObject {
         guard !q.isEmpty else {
             searchResults = []
             showSearchResults = false
+            activeSearchHitMessageID = nil
             return
         }
         let scope = searchInCurrentConversation ? selectedConversationID : nil
@@ -699,6 +712,7 @@ public final class AppModel: ObservableObject {
                     guard let self, self.searchGeneration == gen else { return }
                     self.searchResults = hits
                     self.showSearchResults = true
+                    self.activeSearchHitMessageID = nil
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -712,18 +726,21 @@ public final class AppModel: ObservableObject {
     public func jumpToSearchHit(_ hit: ArchiveStore.SearchHit) {
         guard let store else { return }
         selectedConversationID = hit.conversationID
-        showSearchResults = false
+        // 保持左侧搜索结果显示，方便继续点击其他结果；右侧切换并定位到匹配消息。
         if let conv = conversations.first(where: { $0.id == hit.conversationID }) {
             showingOfficialGroup = isOfficialAccount(conv)
         }
-        highlightedMessageID = hit.messageID
+        activeSearchHitMessageID = hit.messageID
+        let flash = MessageFlashRequest(messageID: hit.messageID)
+        flashRequest = flash
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if self?.highlightedMessageID == hit.messageID { self?.highlightedMessageID = nil }
+            if self?.flashRequest == flash { self?.flashRequest = nil }
         }
         messagesGeneration += 1
         let gen = messagesGeneration
         messages = []
+        scrollToMessageID = nil
         let conversationID = hit.conversationID
         let messageID = hit.messageID
         Task.detached(priority: .userInitiated) {
@@ -1424,7 +1441,8 @@ public final class AppModel: ObservableObject {
         searchQuery = ""
         filterText = ""
         searchResults = []
-        highlightedMessageID = nil
+        activeSearchHitMessageID = nil
+        flashRequest = nil
         scrollToMessageID = nil
         diagnosticsText = ""
         pendingPasswordAccountID = nil

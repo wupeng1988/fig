@@ -109,6 +109,7 @@ public final class HTMLExporter {
         let copyText: String
         let sender: String
         let searchText: String
+        let ocrText: String
         let preview: String
         let category: String
     }
@@ -215,6 +216,7 @@ public final class HTMLExporter {
                         item.rendered.sender,
                         item.message.createTime,
                         item.message.category,
+                        item.rendered.ocrText,
                     ])
                 }
                 pageBuffer.removeAll(keepingCapacity: true)
@@ -460,12 +462,15 @@ public final class HTMLExporter {
         }
         let copyText = Self.copyText(for: message, payload: payload)
         let searchText = Self.searchIndexText(for: message, payload: payload)
+        let ocrText = Self.ocrIndexText(for: message)
         let preview = Self.previewText(for: message, payload: payload)
+        let ocrAttribute = ocrText.isEmpty ? "" : " data-ocr=\"\(Self.escapeAttributeMultiline(ocrText))\""
+        let ocrTag = ocrText.isEmpty ? "" : "<span class=\"ocr-source-tag\" title=\"匹配文字来自图片 OCR 识别\">图片文字</span>"
         let html = """
-        <article class="msg \(cls)" id="m-\(message.id)" data-mid="\(message.id)" data-cat="\(Self.escape(message.category))" data-copy="\(Self.escapeAttributeMultiline(copyText))">
+        <article class="msg \(cls)" id="m-\(message.id)" data-mid="\(message.id)" data-cat="\(Self.escape(message.category))" data-copy="\(Self.escapeAttributeMultiline(copyText))"\(ocrAttribute)>
           \(avatarHTML)
           <div class="msg-content">
-            <div class="meta"><span class="sender">\(Self.escape(sender))</span><time>\(Self.escape(time))</time><button class="copy-btn" type="button" title="复制文本">复制</button></div>
+            <div class="meta"><span class="sender">\(Self.escape(sender))</span><time>\(Self.escape(time))</time>\(ocrTag)<button class="copy-btn" type="button" title="复制文本">复制</button></div>
             <div class="bubble">\(body)</div>
           </div>
         </article>
@@ -475,6 +480,7 @@ public final class HTMLExporter {
             copyText: copyText,
             sender: sender,
             searchText: searchText,
+            ocrText: ocrText,
             preview: preview,
             category: message.category
         )
@@ -541,6 +547,19 @@ public final class HTMLExporter {
             append(attachment.originalName)
         }
         return parts.joined(separator: " ").replacingOccurrences(of: "\n", with: " ")
+    }
+
+    /// 仅图片 OCR 识别文本（用于在搜索结果中标记“匹配来自图片”）。
+    private static func ocrIndexText(for message: StoredMessage) -> String {
+        var parts: [String] = []
+        for attachment in message.attachments {
+            let trimmed = attachment.ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !parts.contains(trimmed) else { continue }
+            parts.append(trimmed)
+        }
+        return parts.joined(separator: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
     }
 
     private static func previewText(for message: StoredMessage, payload: [String: Any]) -> String {
@@ -1653,6 +1672,8 @@ extension HTMLExporter {
       font-size: 12px;
     }
     .msg {
+      position: relative;
+      z-index: 0;
       display: flex;
       flex-direction: row;
       align-items: flex-start;
@@ -1662,19 +1683,26 @@ extension HTMLExporter {
       animation: msg-in 0.18s ease-out;
       scroll-margin-top: 90px;
     }
+    .msg::before {
+      content: "";
+      position: absolute;
+      inset: -4px -6px;
+      border-radius: 12px;
+      background-color: transparent;
+      pointer-events: none;
+      z-index: -1;
+    }
     @keyframes msg-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
     .msg.outgoing { align-self: flex-end; flex-direction: row-reverse; }
     .msg.system { align-self: center; max-width: 92%; }
-    .msg.hash-target .bubble,
-    .msg.hash-target .msg-image {
-      outline: 3px solid color-mix(in srgb, var(--accent) 75%, transparent);
-      outline-offset: 2px;
-      animation: hash-pulse 2.2s ease-out;
+    /* 从搜索结果跳转定位到某条消息时，整条记录背景闪烁 3 次提示匹配位置 */
+    .msg.hash-target::before {
+      animation: hash-flash 2.1s ease-in-out;
     }
-    @keyframes hash-pulse {
-      0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent); }
-      60% { box-shadow: 0 0 0 10px transparent; }
-      100% { box-shadow: var(--shadow); }
+    @keyframes hash-flash {
+      0%, 100% { background-color: transparent; }
+      10%, 38%, 65% { background-color: color-mix(in srgb, var(--accent) 32%, transparent); }
+      24%, 52%, 82% { background-color: transparent; }
     }
     .msg-content { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: 100%; }
     .msg.outgoing .msg-content { align-items: flex-end; }
@@ -1947,7 +1975,30 @@ extension HTMLExporter {
     .gsp-conv { font-weight: 600; font-size: 13px; color: var(--text); }
     .gsp-meta { color: var(--muted); font-size: 11px; }
     .gsp-snippet { margin-top: 3px; color: var(--muted); font-size: 12px; line-height: 1.5; word-break: break-word; }
+    .gsp-ocr-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--accent) 15%, transparent);
+      color: var(--accent);
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1.5;
+      white-space: nowrap;
+    }
     .gsp-empty { padding: 20px; text-align: center; color: var(--muted); font-size: 13px; }
+    .ocr-source-tag {
+      display: none;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--accent) 15%, transparent);
+      color: var(--accent);
+      font-size: 10px;
+      font-weight: 600;
+    }
+    .msg.ocr-search-hit .ocr-source-tag { display: inline-flex; }
 
     /* index page */
     .index-page { padding-bottom: 48px; }
@@ -2414,16 +2465,24 @@ extension HTMLExporter {
           if (!shard || !shard.messages) return;
           var convNameLower = (conv.name || '').toLowerCase();
           shard.messages.forEach(function (m) {
-            // [id, page, text, sender, time, category]
+            // [id, page, text, sender, time, category, ocrText]
             var text = m[2] || '';
             var sender = m[3] || '';
+            var ocrText = m[6] || '';
             var hay = (text + ' ' + sender + ' ' + convNameLower).toLowerCase();
             for (var i = 0; i < terms.length; i++) {
               if (hay.indexOf(terms[i]) === -1) return;
             }
+            var ocrLower = ocrText.toLowerCase();
+            var ocrMatch = false;
+            if (ocrLower) {
+              for (var j = 0; j < terms.length; j++) {
+                if (ocrLower.indexOf(terms[j]) !== -1) { ocrMatch = true; break; }
+              }
+            }
             matches.push({
               id: m[0], page: m[1], text: text, sender: sender, time: m[4] || 0,
-              category: m[5] || '', conv: conv
+              category: m[5] || '', ocrText: ocrText, ocrMatch: ocrMatch, conv: conv
             });
           });
         });
@@ -2452,13 +2511,21 @@ extension HTMLExporter {
           convSpan.className = 'gsp-conv';
           convSpan.textContent = m.conv.name || '会话';
           head.appendChild(convSpan);
+          if (m.ocrMatch) {
+            var ocrBadge = document.createElement('span');
+            ocrBadge.className = 'gsp-ocr-badge';
+            ocrBadge.textContent = '图片文字';
+            ocrBadge.title = '匹配文字来自图片 OCR 识别';
+            head.appendChild(ocrBadge);
+          }
           var meta = document.createElement('span');
           meta.className = 'gsp-meta';
           meta.textContent = (m.sender ? m.sender + ' · ' : '') + formatTime(m.time) + ' · 第 ' + m.page + ' 页';
           head.appendChild(meta);
           var snippet = document.createElement('div');
           snippet.className = 'gsp-snippet';
-          appendHighlighted(snippet, snippetAround(m.text || m.category, terms), terms);
+          var snippetSource = (m.ocrMatch && m.ocrText) ? m.ocrText : (m.text || m.category);
+          appendHighlighted(snippet, snippetAround(snippetSource, terms), terms);
           a.appendChild(head);
           a.appendChild(snippet);
           a.addEventListener('click', function () { gsp.hidden = true; });
@@ -2503,9 +2570,18 @@ extension HTMLExporter {
           var dividers = document.querySelectorAll('.messages .date-divider');
           var shown = 0;
           msgs.forEach(function (m) {
-            if (!q) { m.classList.remove('hidden'); shown++; return; }
-            var hit = (m.textContent || '').toLowerCase().indexOf(q) !== -1;
+            if (!q) {
+              m.classList.remove('hidden');
+              m.classList.remove('ocr-search-hit');
+              shown++;
+              return;
+            }
+            var textHit = (m.textContent || '').toLowerCase().indexOf(q) !== -1;
+            var ocr = (m.getAttribute('data-ocr') || '').toLowerCase();
+            var ocrHit = !!ocr && ocr.indexOf(q) !== -1;
+            var hit = textHit || ocrHit;
             m.classList.toggle('hidden', !hit);
+            m.classList.toggle('ocr-search-hit', ocrHit);
             if (hit) shown++;
           });
           dividers.forEach(function (d) { d.classList.toggle('hidden', !!q); });
@@ -2549,8 +2625,11 @@ extension HTMLExporter {
         var id = location.hash.slice(1);
         var el = document.getElementById(id);
         if (!el) return;
+        // 先移除再强制回流，保证重复点击同一条搜索结果时闪烁动画也会重新播放。
+        el.classList.remove('hash-target');
+        void el.offsetWidth;
         el.classList.add('hash-target');
-        setTimeout(function () { el.classList.remove('hash-target'); }, 2600);
+        setTimeout(function () { el.classList.remove('hash-target'); }, 2300);
         setTimeout(function () {
           try { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (e) { el.scrollIntoView(); }
         }, 60);

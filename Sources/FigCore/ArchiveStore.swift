@@ -305,8 +305,9 @@ public final class ArchiveStore {
             .integer(Int64(decoded.parserVersion)), .integer(sourceMessageID),
         ])
 
-        try updateSearchDocument(messageID: messageID, conversationID: conversationID, content: decoded.searchText)
+        // 附件先落库再刷新搜索文档，确保保留的转写/OCR 文本（重新解析时来自旧附件）仍可被搜索到。
         try replaceAttachments(messageID: messageID, attachments: decoded.attachments, now: now)
+        try refreshSearchDocumentForMessage(messageID: messageID)
         return messageID
     }
 
@@ -631,6 +632,8 @@ public final class ArchiveStore {
         public let conversationName: String
         public let snippet: String
         public let createTime: Int64
+        /// 匹配文字来自图片 OCR 识别结果（附件 ocr_text），界面上需要给出“来自图片”标记。
+        public let matchesImageOCR: Bool
     }
 
     public func search(
@@ -725,16 +728,33 @@ public final class ArchiveStore {
             """,
             messageIDs.map { .integer($0) }
         )
+        let ocrRows = try db.query(
+            """
+            SELECT message_id, ocr_text FROM attachment
+            WHERE message_id IN (\(placeholders)) AND ocr_text <> ''
+            ORDER BY message_id, id
+            """,
+            messageIDs.map { .integer($0) }
+        )
+        var ocrTextsByMessage: [Int64: [String]] = [:]
+        for row in ocrRows {
+            ocrTextsByMessage[row.int64(0), default: []].append(row.stringValue(1))
+        }
         return rows.map { row in
+            let messageID = row.int64(0)
             let display = Self.displayName(remark: row.stringValue(4), nick: row.stringValue(5), fallback: row.stringValue(2))
             let content = row.stringValue(7)
+            let matchedOCR = (ocrTextsByMessage[messageID] ?? []).first {
+                $0.range(of: trimmed, options: .caseInsensitive) != nil
+            }
             return SearchHit(
-                messageID: row.int64(0),
+                messageID: messageID,
                 conversationID: row.int64(1),
                 conversationUsername: row.stringValue(2),
                 conversationName: display,
-                snippet: Self.snippet(content: content, query: trimmed),
-                createTime: row.int64(6)
+                snippet: Self.snippet(content: matchedOCR ?? content, query: trimmed),
+                createTime: row.int64(6),
+                matchesImageOCR: matchedOCR != nil
             )
         }
     }
@@ -761,11 +781,25 @@ public final class ArchiveStore {
         try db.transaction {
             try db.execute("DELETE FROM message_fts")
             try db.execute("DELETE FROM search_document")
-            let rows = try db.query("SELECT id, conversation_id, search_text FROM message WHERE search_text <> ''")
+            // 与 refreshSearchDocumentForMessage 保持同一规则：消息文本 + 附件转写 + OCR 文本 + 文件名。
+            let attachRows = try db.query("SELECT message_id, transcription, ocr_text, original_name FROM attachment ORDER BY message_id, id")
+            var attachPartsByMessage: [Int64: [String]] = [:]
+            for row in attachRows {
+                let messageID = row.int64(0)
+                for column in 1...3 {
+                    let value = row.stringValue(column)
+                    if !value.isEmpty { attachPartsByMessage[messageID, default: []].append(value) }
+                }
+            }
+            let rows = try db.query("SELECT id, conversation_id, search_text FROM message")
             for row in rows {
                 let id = row.int64(0)
                 let conv = row.int64(1)
-                let text = row.stringValue(2)
+                var parts = [row.stringValue(2)]
+                parts.append(contentsOf: attachPartsByMessage[id] ?? [])
+                let combined = parts.filter { !$0.isEmpty }.joined(separator: " ")
+                let text = combined.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
                 try db.execute("INSERT INTO search_document(message_id, conversation_id, content) VALUES (?, ?, ?)", [.integer(id), .integer(conv), .text(text)])
                 try db.execute("INSERT INTO message_fts(rowid, content, message_id, conversation_id) VALUES (?, ?, ?, ?)", [.integer(id), .text(text), .integer(id), .integer(conv)])
             }

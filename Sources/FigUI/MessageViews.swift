@@ -141,6 +141,7 @@ struct MessageBubbleView: View {
     let conversation: Conversation
     @ObservedObject private var audioPlayer = AudioPlayerModel.shared
     @State private var showRaw = false
+    @State private var flashOn = false
 
     private var payload: [String: Any] { FigFormat.payload(message.payloadJSON) }
 
@@ -182,8 +183,28 @@ struct MessageBubbleView: View {
         .padding(.vertical, 2)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(model.highlightedMessageID == message.id ? Color.yellow.opacity(0.22) : Color.clear)
+                .fill(flashOn ? Color.yellow.opacity(0.42) : Color.clear)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.orange.opacity(flashOn ? 0.65 : 0), lineWidth: 1.5)
+        )
+        .task(id: model.flashRequest) {
+            guard let request = model.flashRequest, request.messageID == message.id else {
+                if flashOn { flashOn = false }
+                return
+            }
+            // 从搜索结果定位到该消息后，背景闪烁 3 次提示匹配位置。
+            for _ in 0..<3 {
+                if Task.isCancelled { break }
+                withAnimation(.easeInOut(duration: 0.18)) { flashOn = true }
+                try? await Task.sleep(nanoseconds: 280_000_000)
+                if Task.isCancelled { break }
+                withAnimation(.easeInOut(duration: 0.18)) { flashOn = false }
+                try? await Task.sleep(nanoseconds: 180_000_000)
+            }
+            if Task.isCancelled { flashOn = false }
+        }
         .id(message.id)
     }
 

@@ -551,3 +551,53 @@ private func makeTempDir(_ name: String = "fig-test") throws -> URL {
     #expect(!timedOut.succeeded)
     #expect(elapsed < 5)
 }
+
+@Test func searchMarksImageOCRMatchesAndKeepsOCRIndexAfterReparseAndRebuild() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ArchiveStore(accountID: "acct", accountDirectory: dir.appendingPathComponent("acct"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "好友")
+
+    let imageRaw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: 1, serverID: "img-1", sortSeq: 1000, createTime: 1000, rawType: 3, contentHash: "h1")
+    let (imageSid, _) = try store.upsertSourceMessage(conversationID: convID, raw: imageRaw)
+    let stored = try store.media.storeData(Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), ext: "png")
+    let imageAtt = Attachment(kind: "image", sha256: stored.sha256, storedRelPath: stored.relativePath, size: stored.size, mime: "image/png", status: "present")
+    let imageMsgID = try store.upsertMessage(
+        conversationID: convID, sourceMessageID: imageSid, raw: imageRaw,
+        decoded: DecodedMessage(category: "image", typeBase: 3, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [imageAtt])
+    )
+    let attachmentID = try #require(try store.attachments(messageID: imageMsgID).first?.id)
+    try store.updateAttachmentText(attachmentID: attachmentID, ocrText: "图片里的会议纪要内容")
+
+    let textRaw = RawSourceMessage(sourceDB: "message_0.db", sourceTable: "Msg_x", localID: 2, serverID: "txt-1", sortSeq: 2000, createTime: 2000, rawType: 1, contentHash: "h2")
+    let (textSid, _) = try store.upsertSourceMessage(conversationID: convID, raw: textRaw)
+    let textMsgID = try store.upsertMessage(
+        conversationID: convID, sourceMessageID: textSid, raw: textRaw,
+        decoded: DecodedMessage(category: "text", typeBase: 1, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{\"v\":1,\"text\":\"普通会议纪要\"}", searchText: "普通会议纪要")
+    )
+
+    let hits = try store.search(query: "会议纪要")
+    #expect(hits.count == 2)
+    let imageHit = try #require(hits.first { $0.messageID == imageMsgID })
+    let textHit = try #require(hits.first { $0.messageID == textMsgID })
+    #expect(imageHit.matchesImageOCR)
+    #expect(imageHit.snippet.contains("图片里的会议纪要内容"))
+    #expect(!textHit.matchesImageOCR)
+    #expect(textHit.snippet.contains("普通会议纪要"))
+
+    // 重新解析该图片消息（新解析结果附件缺失）时，保留旧 OCR 文本，搜索索引也必须继续包含 OCR 文本。
+    _ = try store.upsertMessage(
+        conversationID: convID, sourceMessageID: imageSid, raw: imageRaw,
+        decoded: DecodedMessage(category: "image", typeBase: 3, senderUsername: "wxid_friend", direction: "incoming", payloadJSON: "{}", searchText: "", attachments: [Attachment(kind: "image", size: 0, mime: "image/png", status: "missing")])
+    )
+    let afterReparse = try store.search(query: "会议纪要")
+    #expect(afterReparse.first { $0.messageID == imageMsgID }?.matchesImageOCR == true)
+
+    // 重建索引同样保留附件 OCR 文本。
+    try store.rebuildSearchIndex()
+    let afterRebuild = try store.search(query: "会议纪要")
+    #expect(afterRebuild.count == 2)
+    let rebuiltImageHit = try #require(afterRebuild.first { $0.messageID == imageMsgID })
+    #expect(rebuiltImageHit.matchesImageOCR)
+    #expect(try store.search(query: "不存在").isEmpty)
+}

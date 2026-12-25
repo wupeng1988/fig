@@ -527,3 +527,55 @@ private func makeTimestamp(year: Int, month: Int, day: Int, hour: Int = 12) -> I
     let manifest = try String(contentsOf: outDir.appendingPathComponent("manifest.json"), encoding: .utf8)
     #expect(manifest.contains("\"inline_assets\" : true"))
 }
+
+@Test func htmlExportMarksOCRSearchResultsAndPageSearch() throws {
+    let dir = try tempDir("fig-export-ocr")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeStore(accountDirectory: dir.appendingPathComponent("account"))
+    let convID = try store.upsertConversation(username: "wxid_friend", kind: "friend", displayName: "图片搜索", lastTimestamp: 2000, sortTimestamp: 2000)
+
+    let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5])
+    let storedImage = try store.media.storeData(jpeg, ext: "jpg")
+    let ocrText = "图片中显示的发票号码 123456"
+    let imageAttachment = FigAttachment(
+        kind: "image", sha256: storedImage.sha256, storedRelPath: storedImage.relativePath,
+        size: storedImage.size, mime: "image/jpeg", status: "present", ocrText: ocrText
+    )
+    try insertMessage(store: store, convID: convID, localID: 1, category: "image", searchText: "", payloadJSON: "{}", createTime: 1000, attachments: [imageAttachment], rawType: 3)
+    try insertMessage(store: store, convID: convID, localID: 2, category: "text", searchText: "普通文本", payloadJSON: MessageDecoderJSON.text("普通文本"), createTime: 2000, rawType: 1)
+
+    let conv = try #require(try store.conversation(id: convID))
+    let outDir = dir.appendingPathComponent("export")
+    let result = try HTMLExporter(store: store).export(conversations: [conv], to: outDir)
+
+    let page = try String(contentsOf: outDir.appendingPathComponent(result.pages[0].relativePath), encoding: .utf8)
+    #expect(page.contains("data-ocr=\"\(ocrText)\""))
+    #expect(page.contains("class=\"ocr-source-tag\""))
+    #expect(page.contains("匹配文字来自图片 OCR 识别"))
+
+    let appJS = try String(contentsOf: outDir.appendingPathComponent("assets/app.js"), encoding: .utf8)
+    #expect(appJS.contains("gsp-ocr-badge"))
+    #expect(appJS.contains("m[6]"))
+    #expect(appJS.contains("ocrMatch"))
+    #expect(appJS.contains("ocr-search-hit"))
+    #expect(appJS.contains("data-ocr"))
+
+    let css = try String(contentsOf: outDir.appendingPathComponent("assets/style.css"), encoding: .utf8)
+    #expect(css.contains(".gsp-ocr-badge"))
+    #expect(css.contains(".msg.ocr-search-hit .ocr-source-tag"))
+    #expect(css.contains(".msg.hash-target::before"))
+    #expect(css.contains("@keyframes hash-flash"))
+    #expect(!css.contains("hash-pulse"))
+
+    let shard = try String(contentsOf: outDir.appendingPathComponent("conv/\(HTMLExporter.slug(for: conv))/search.js"), encoding: .utf8)
+    let prefix = "(window.__FIG_SEARCH_SHARDS=window.__FIG_SEARCH_SHARDS||{})[\(convID)] = "
+    #expect(shard.hasPrefix(prefix))
+    let jsonText = String(shard.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines).dropLast())
+    let obj = try #require(try JSONSerialization.jsonObject(with: Data(jsonText.utf8)) as? [String: Any])
+    let entries = try #require(obj["messages"] as? [[Any]])
+    #expect(entries.count == 2)
+    let imageEntry = try #require(entries.first { ($0[5] as? String) == "image" })
+    let textEntry = try #require(entries.first { ($0[5] as? String) == "text" })
+    #expect((imageEntry[6] as? String) == ocrText)
+    #expect((textEntry[6] as? String) == "")
+}
